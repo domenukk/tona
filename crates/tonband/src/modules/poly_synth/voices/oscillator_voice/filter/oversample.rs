@@ -2,11 +2,6 @@
 //! (`resample::polyphase_iir`, 16th-order Cauer elliptic `> 106 dB` stopband, `< 0.001 dB` ripple
 //! to `0.445 fs`) for both mono and true stereo unison voice channels.
 
-#![cfg_attr(
-    feature = "mcu-lite",
-    allow(dead_code, unused_variables, unused_imports)
-)]
-
 #[cfg(all(feature = "simd", not(feature = "embedded-dsp")))]
 use wide::f32x8;
 
@@ -23,12 +18,15 @@ use crate::{
     resample::polyphase_iir::{PolyphaseIirDownsampler, PolyphaseIirUpsampler},
 };
 
+#[cfg(not(feature = "mcu-lite"))]
 const HALF: f32 = 0.5;
 const SUBBLOCK_INV_STEP_7: f32 = 1.0 / 7.0;
+#[cfg(not(feature = "mcu-lite"))]
 const SUBBLOCK_XFADE_INV_LEN: f32 = 1.0 / 8.0;
 const REL_STEADY_TOL: f32 = 2.0e-4;
 const LADDER_MIN_G: f32 = 1.0e-6;
 const LADDER_MAX_G: f32 = 20.0;
+#[cfg(not(feature = "mcu-lite"))]
 const LADDER_MAX_BIG_G: f32 = 0.999;
 
 /// Zero-allocation per-channel 2× polyphase half-band IIR oversampler state.
@@ -89,6 +87,7 @@ pub(super) struct ChannelFilterSpec {
 
 struct VoiceChannelRef<'a> {
     state: &'a mut VoiceSvfState,
+    #[cfg(not(feature = "mcu-lite"))]
     oversampler: &'a mut VoiceOversampler2x,
     prev_input: &'a mut f32,
     prev_output: &'a mut f32,
@@ -245,7 +244,8 @@ fn step_channel_scalar_impl(
     input: f32,
     (fc, q): (f32, f32),
     spec: ChannelFilterSpec,
-    (use_2x, entering_2x_mid_note): (bool, bool),
+    #[cfg(not(feature = "mcu-lite"))] (use_2x, entering_2x_mid_note): (bool, bool),
+    #[cfg(feature = "mcu-lite")] (_use_2x, _entering_2x_mid_note): (bool, bool),
 ) -> f32 {
     let drive_f32 = geometric_drive(spec.waveform, spec.current_timbre);
     #[cfg(not(feature = "mcu-lite"))]
@@ -282,8 +282,6 @@ fn step_channel_scalar_impl(
         *ch.prev_output = out;
         return out;
     }
-    #[cfg(feature = "mcu-lite")]
-    let _ = (use_2x, entering_2x_mid_note);
     *ch.prev_input = input;
     let y = step_single_raw_sample(
         ch.state,
@@ -373,6 +371,7 @@ fn apply_ladder_block_8_1x(
 }
 
 #[inline(always)]
+#[cfg(not(feature = "mcu-lite"))]
 fn saturate_and_decimate_pair(
     down: &mut PolyphaseIirDownsampler,
     y_even: f32,
@@ -385,6 +384,7 @@ fn saturate_and_decimate_pair(
     down.step_pair_fast(s0, s1)
 }
 
+#[cfg(not(feature = "mcu-lite"))]
 fn filter_svf_lp_block_8_2x(
     state: &mut VoiceSvfState,
     oversampler: &mut VoiceOversampler2x,
@@ -440,6 +440,7 @@ fn filter_svf_lp_block_8_2x(
     state.last_output = last_raw;
 }
 
+#[cfg(not(feature = "mcu-lite"))]
 fn filter_ladder_block_8_2x(
     state: &mut VoiceSvfState,
     oversampler: &mut VoiceOversampler2x,
@@ -480,6 +481,7 @@ fn filter_ladder_block_8_2x(
     state.last_output = last_raw;
 }
 
+#[cfg(not(feature = "mcu-lite"))]
 fn filter_diode_block_8_2x(
     state: &mut VoiceSvfState,
     oversampler: &mut VoiceOversampler2x,
@@ -509,6 +511,7 @@ fn filter_diode_block_8_2x(
     state.sample_rate_inv = half_sr_inv;
 }
 
+#[cfg(not(feature = "mcu-lite"))]
 fn filter_korg35_block_8_2x(
     state: &mut VoiceSvfState,
     oversampler: &mut VoiceOversampler2x,
@@ -544,6 +547,7 @@ fn filter_korg35_block_8_2x(
     state.sample_rate_inv = half_sr_inv;
 }
 
+#[cfg(not(feature = "mcu-lite"))]
 fn filter_channel_block_8_oversampled_2x(
     state: &mut VoiceSvfState,
     oversampler: &mut VoiceOversampler2x,
@@ -660,7 +664,8 @@ fn filter_channel_block_8_with_gate(
     arr: &mut [f32; 8],
     fc_lanes: &[f32; 8],
     spec: ChannelFilterSpec,
-    (prev_gate, next_2x): (OversampleGateState, bool),
+    #[cfg(not(feature = "mcu-lite"))] (prev_gate, next_2x): (OversampleGateState, bool),
+    #[cfg(feature = "mcu-lite")] (_prev_gate, _next_2x): (OversampleGateState, bool),
 ) {
     let run_1x = |st: &mut VoiceSvfState, p_in: &mut f32, buf: &mut [f32; 8]| {
         OscillatorVoice::filter_channel_block_8_1x(
@@ -681,7 +686,6 @@ fn filter_channel_block_8_with_gate(
 
     #[cfg(feature = "mcu-lite")]
     {
-        let _ = (prev_gate, next_2x);
         run_1x(ch.state, ch.prev_input, arr);
         *ch.prev_output = arr[7];
     }
@@ -857,6 +861,7 @@ impl OscillatorVoice {
         filter_channel_block_8_with_gate(
             VoiceChannelRef {
                 state: &mut self.svf_state,
+                #[cfg(not(feature = "mcu-lite"))]
                 oversampler: &mut self.oversampler_l,
                 prev_input: &mut self.prev_filter_input,
                 prev_output: &mut self.prev_filter_output,
@@ -901,6 +906,7 @@ impl OscillatorVoice {
         filter_channel_block_8_with_gate(
             VoiceChannelRef {
                 state: &mut self.svf_state,
+                #[cfg(not(feature = "mcu-lite"))]
                 oversampler: &mut self.oversampler_l,
                 prev_input: &mut self.prev_filter_input,
                 prev_output: &mut self.prev_filter_output,
@@ -913,6 +919,7 @@ impl OscillatorVoice {
         filter_channel_block_8_with_gate(
             VoiceChannelRef {
                 state: &mut self.svf_state_r,
+                #[cfg(not(feature = "mcu-lite"))]
                 oversampler: &mut self.oversampler_r,
                 prev_input: &mut self.prev_filter_input_r,
                 prev_output: &mut self.prev_filter_output_r,
@@ -960,6 +967,7 @@ impl OscillatorVoice {
         let out = step_channel_scalar_impl(
             VoiceChannelRef {
                 state: &mut self.svf_state,
+                #[cfg(not(feature = "mcu-lite"))]
                 oversampler: &mut self.oversampler_l,
                 prev_input: &mut self.prev_filter_input,
                 prev_output: &mut self.prev_filter_output,
@@ -1007,6 +1015,7 @@ impl OscillatorVoice {
         let out_l = step_channel_scalar_impl(
             VoiceChannelRef {
                 state: &mut self.svf_state,
+                #[cfg(not(feature = "mcu-lite"))]
                 oversampler: &mut self.oversampler_l,
                 prev_input: &mut self.prev_filter_input,
                 prev_output: &mut self.prev_filter_output,
@@ -1019,6 +1028,7 @@ impl OscillatorVoice {
         let out_r = step_channel_scalar_impl(
             VoiceChannelRef {
                 state: &mut self.svf_state_r,
+                #[cfg(not(feature = "mcu-lite"))]
                 oversampler: &mut self.oversampler_r,
                 prev_input: &mut self.prev_filter_input_r,
                 prev_output: &mut self.prev_filter_output_r,

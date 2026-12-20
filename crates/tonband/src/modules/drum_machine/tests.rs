@@ -1124,7 +1124,7 @@ fn test_r17_f04_drum_machine_state_gain_pan_spread_and_nan_sanitization() {
 }
 
 #[test]
-fn with_voice_limits_and_mix_only_caps_polyphony_and_outputs() {
+fn with_config_caps_polyphony_and_mix_only_outputs() {
     use crate::graph::node::GraphNode;
 
     let _guard = crate::buffer_pool::TEST_MUTEX.lock();
@@ -1132,7 +1132,11 @@ fn with_voice_limits_and_mix_only_caps_polyphony_and_outputs() {
     let mut pool = AudioBufferPool::new();
     let ctx = ProcessContext::new(44_100.0, 2, 0);
 
-    let mut dm = DrumMachineNode::with_voice_limits(2, 4).with_mix_only(true);
+    let mut dm = DrumMachineNode::with_config(DrumMachineConfig {
+        max_synth_voices: 2,
+        max_active_samples: 4,
+        output_mode: DrumOutputMode::MixOnly,
+    });
     dm.activate_impl(44_100.0, 128);
     assert_eq!(dm.voices.capacity(), 4);
     assert_eq!(dm.active_samples.capacity(), 8);
@@ -1164,7 +1168,11 @@ fn with_voice_limits_and_mix_only_caps_polyphony_and_outputs() {
     );
 
     let mut out_batch = dm.process_buffer(pool.get_data_batch(1), 128, &mut pool, &ctx);
-    assert_eq!(out_batch.len(), 1, "mix_only must emit only output 0");
+    assert_eq!(
+        out_batch.len(),
+        1,
+        "DrumOutputMode::MixOnly must emit only output 0"
+    );
     let audio = out_batch
         .take_audio(0, &mut pool)
         .expect("stereo mix output");

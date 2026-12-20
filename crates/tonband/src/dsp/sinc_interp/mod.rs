@@ -1,5 +1,3 @@
-#![cfg_attr(feature = "mcu-lite", allow(dead_code))]
-
 use alloc::vec::Vec;
 
 use crate::fast_math::{FastMathExt, ext::MissingFloatExt};
@@ -13,6 +11,7 @@ pub const BANDLIMITED_SINC_TIERS: usize = 8;
 /// Number of fractional phase subdivisions per tier in [`SINC_TABLE_BANDLIMITED`].
 pub const BANDLIMITED_SINC_PHASES: usize = 64;
 /// Number of unique half-symmetric phase rows (`0..=32`) per tier in [`SINC_TABLE_BANDLIMITED_HALF`].
+#[cfg(any(not(feature = "mcu-lite"), test))]
 const BANDLIMITED_HALF_PHASES: usize = BANDLIMITED_SINC_PHASES / 2 + 1;
 /// Number of taps per phase row in [`SINC_TABLE_BANDLIMITED`].
 pub const BANDLIMITED_SINC_TAPS: usize = 32;
@@ -24,8 +23,10 @@ pub const MIP_LEVELS: usize = 4;
 const MIP_FIR_TAPS: usize = 63;
 
 const SINC_LEFT_RADIUS: usize = 3;
+#[cfg(not(feature = "mcu-lite"))]
 const SINC_RIGHT_RADIUS: usize = 4;
 const BANDLIMITED_LEFT_RADIUS: usize = 15;
+#[cfg(not(feature = "mcu-lite"))]
 const BANDLIMITED_RIGHT_RADIUS: usize = 16;
 const HERMITE_LEFT_RADIUS: usize = 1;
 const HERMITE_RIGHT_RADIUS: usize = 2;
@@ -33,7 +34,9 @@ const HERMITE_TAPS: usize = 4;
 const BANDLIMITED_HALF_WIDTH: f64 = 16.0;
 const STEREO_CHANNELS: usize = 2;
 const MONO_CHANNELS: usize = 1;
+#[cfg(not(feature = "mcu-lite"))]
 const UNIT_STEP_EPSILON: f32 = 1.001;
+#[cfg(not(feature = "mcu-lite"))]
 const MAX_FRAC_CLAMP: f32 = 0.999_999;
 const Q32_FRAC_TO_Q24_SHIFT: u32 = 8;
 const Q24_INV_SCALE: f32 = 1.0 / 16_777_216.0;
@@ -239,6 +242,7 @@ const fn build_bandlimited_sinc_tier(
     tier_table
 }
 
+#[cfg(any(not(feature = "mcu-lite"), test))]
 const fn build_bandlimited_sinc_tier_half(
     tier: usize,
 ) -> [[f32; BANDLIMITED_SINC_TAPS]; BANDLIMITED_HALF_PHASES] {
@@ -303,6 +307,7 @@ pub static SINC_TABLE_BANDLIMITED: [[[f32; BANDLIMITED_SINC_TAPS]; BANDLIMITED_S
 /// Half-symmetric 8-tier $\times$ 33-phase $\times$ 32-tap `.rodata` LUT (`33 KiB`), exploiting
 /// exact time-reversal symmetry `row[64 - p][31 - t] == row[p][t]` so LTO `--gc-sections`
 /// reclaims `~31 KiB` of `.rodata` Flash and XIP cache footprint on embedded MCUs.
+#[cfg(any(not(feature = "mcu-lite"), test))]
 static SINC_TABLE_BANDLIMITED_HALF: [[[f32; BANDLIMITED_SINC_TAPS]; BANDLIMITED_HALF_PHASES];
     BANDLIMITED_SINC_TIERS] = [
     build_bandlimited_sinc_tier_half(0),
@@ -338,6 +343,7 @@ pub fn select_bandlimited_sinc_tier(step: f32) -> usize {
 
 #[inline]
 #[must_use]
+#[cfg(not(feature = "mcu-lite"))]
 fn phase_index_256(frac: f32) -> usize {
     let phase_f = frac.clamp(0.0, MAX_FRAC_CLAMP) * (SINC_PHASES as f32);
     (phase_f as usize).min(SINC_PHASES - 1)
@@ -345,6 +351,7 @@ fn phase_index_256(frac: f32) -> usize {
 
 #[inline]
 #[must_use]
+#[cfg(not(feature = "mcu-lite"))]
 fn phase_index_64(frac: f32) -> usize {
     let phase_f = frac.clamp(0.0, MAX_FRAC_CLAMP) * (BANDLIMITED_SINC_PHASES as f32);
     (phase_f as usize).min(BANDLIMITED_SINC_PHASES - 1)
@@ -352,6 +359,7 @@ fn phase_index_64(frac: f32) -> usize {
 
 #[inline(always)]
 #[must_use]
+#[cfg(any(not(feature = "mcu-lite"), test))]
 fn resolve_half_bandlimited_row(
     tier: usize,
     phase_idx: usize,
@@ -369,6 +377,7 @@ fn resolve_half_bandlimited_row(
 
 #[inline(always)]
 #[must_use]
+#[cfg(any(not(feature = "mcu-lite"), test))]
 const fn tap_weight(row: &[f32; BANDLIMITED_SINC_TAPS], t: usize, reversed: bool) -> f32 {
     if reversed {
         row[BANDLIMITED_SINC_TAPS - 1 - t]
@@ -379,6 +388,7 @@ const fn tap_weight(row: &[f32; BANDLIMITED_SINC_TAPS], t: usize, reversed: bool
 
 #[inline]
 #[must_use]
+#[cfg(not(feature = "mcu-lite"))]
 const fn clamped_tap_frame(idx: usize, tap: usize, left_radius: usize, max_frame: usize) -> usize {
     let raw = idx.saturating_add(tap).saturating_sub(left_radius);
     if raw > max_frame { max_frame } else { raw }
@@ -552,11 +562,11 @@ pub fn sinc_interp_bandlimited_mono_with_tier(
     data: &[f32],
     idx: usize,
     frac: f32,
-    tier: usize,
+    #[cfg(not(feature = "mcu-lite"))] tier: usize,
+    #[cfg(feature = "mcu-lite")] _tier: usize,
 ) -> f32 {
     #[cfg(feature = "mcu-lite")]
     {
-        let _ = tier;
         hermite_4pt_strided_fast(data, idx, frac, MONO_CHANNELS, 0)
     }
     #[cfg(not(feature = "mcu-lite"))]
@@ -615,11 +625,11 @@ pub fn sinc_interp_bandlimited_stereo_with_tier(
     data: &[f32],
     idx: usize,
     frac: f32,
-    tier: usize,
+    #[cfg(not(feature = "mcu-lite"))] tier: usize,
+    #[cfg(feature = "mcu-lite")] _tier: usize,
 ) -> (f32, f32) {
     #[cfg(feature = "mcu-lite")]
     {
-        let _ = tier;
         hermite_4pt_stereo(data, idx, frac)
     }
     #[cfg(not(feature = "mcu-lite"))]
@@ -693,11 +703,11 @@ pub fn sinc_interp_bandlimited_stereo(
     data: &[f32],
     idx: usize,
     frac: f32,
-    step: f32,
+    #[cfg(not(feature = "mcu-lite"))] step: f32,
+    #[cfg(feature = "mcu-lite")] _step: f32,
 ) -> (f32, f32) {
     #[cfg(feature = "mcu-lite")]
     {
-        let _ = step;
         hermite_4pt_stereo(data, idx, frac)
     }
     #[cfg(not(feature = "mcu-lite"))]
@@ -772,11 +782,11 @@ pub fn sinc_interp_bandlimited_strided(
     frac: f32,
     channels: usize,
     ch: usize,
-    step: f32,
+    #[cfg(not(feature = "mcu-lite"))] step: f32,
+    #[cfg(feature = "mcu-lite")] _step: f32,
 ) -> f32 {
     #[cfg(feature = "mcu-lite")]
     {
-        let _ = step;
         hermite_4pt_strided_fast(data, idx, frac, channels, ch)
     }
     #[cfg(not(feature = "mcu-lite"))]

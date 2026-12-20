@@ -87,7 +87,7 @@ impl LiteOscillator {
         self.drift_phase = 0.0;
     }
 
-    #[cfg_attr(feature = "mcu-lite", allow(dead_code))]
+    #[cfg(any(not(feature = "mcu-lite"), feature = "simd"))]
     #[inline(always)]
     fn sync_external_phase(&mut self) {
         if self.phase.to_bits() != self.last_synced_phase.to_bits() {
@@ -284,96 +284,68 @@ impl LiteOscillator {
     /// Synthesizes one sample with pulse width `pw` from `freq_hz` using exact `u64` `freq / sr` ratio.
     #[inline]
     pub fn process_sample_hz_pw(&mut self, freq_hz: f32, pw: f32, waveform: Waveform) -> f32 {
-        #[cfg(feature = "mcu-lite")]
-        {
-            self.ensure_sample_rate_cached();
-            let inv_sr = self.sample_rate_inv;
-            let eff_freq = if freq_hz.is_finite() {
-                if self.warmth > DRIFT_WARMTH_EPSILON {
-                    freq_hz * self.compute_drift_mod(inv_sr)
-                } else {
-                    freq_hz
-                }
-            } else {
-                0.0
-            };
-            let inc = eff_freq * inv_sr;
-            let p = self.phase;
-            let val = Self::eval_waveform_at_phase(p, inc.abs(), pw, waveform);
-            let next_p = wrap_unit_phase(p + inc);
-            self.phase = next_p;
-            self.last_synced_phase = next_p;
-            val
-        }
         #[cfg(not(feature = "mcu-lite"))]
-        {
-            self.sync_external_phase();
-            self.ensure_sample_rate_cached();
-            let inv_sr = self.sample_rate_inv;
-            let eff_freq = if freq_hz.is_finite() {
-                if self.warmth > DRIFT_WARMTH_EPSILON {
-                    freq_hz * self.compute_drift_mod(inv_sr)
-                } else {
-                    freq_hz
-                }
+        self.sync_external_phase();
+        self.ensure_sample_rate_cached();
+        let inv_sr = self.sample_rate_inv;
+        let eff_freq = if freq_hz.is_finite() {
+            if self.warmth > DRIFT_WARMTH_EPSILON {
+                freq_hz * self.compute_drift_mod(inv_sr)
             } else {
-                0.0
-            };
-            let p = crate::fast_math::phase_u64_to_unit_f32(self.phase_u64);
-            let val = Self::eval_waveform_at_phase(p, (eff_freq * inv_sr).abs(), pw, waveform);
+                freq_hz
+            }
+        } else {
+            0.0
+        };
+        let inc = eff_freq * inv_sr;
+        #[cfg(feature = "mcu-lite")]
+        let p = self.phase;
+        #[cfg(not(feature = "mcu-lite"))]
+        let p = crate::fast_math::phase_u64_to_unit_f32(self.phase_u64);
+        let val = Self::eval_waveform_at_phase(p, inc.abs(), pw, waveform);
+        #[cfg(feature = "mcu-lite")]
+        let next_p = wrap_unit_phase(p + inc);
+        #[cfg(not(feature = "mcu-lite"))]
+        let next_p = {
             let inc_u64 = self.sample_rate_scale.hz_to_inc_u64(eff_freq);
             self.phase_u64 = self.phase_u64.wrapping_add(inc_u64);
-            let next_p = crate::fast_math::phase_u64_to_unit_f32(self.phase_u64);
-            self.phase = next_p;
-            self.last_synced_phase = next_p;
-            val
-        }
+            crate::fast_math::phase_u64_to_unit_f32(self.phase_u64)
+        };
+        self.phase = next_p;
+        self.last_synced_phase = next_p;
+        val
     }
 
     #[inline]
     pub fn process_sample_pw(&mut self, phase_inc: f32, pw: f32, waveform: Waveform) -> f32 {
-        #[cfg(feature = "mcu-lite")]
-        {
-            let eff_inc = if phase_inc.is_finite() {
-                if self.warmth > DRIFT_WARMTH_EPSILON {
-                    self.ensure_sample_rate_cached();
-                    phase_inc * self.compute_drift_mod(self.sample_rate_inv)
-                } else {
-                    phase_inc
-                }
-            } else {
-                0.0
-            };
-            let p = self.phase;
-            let val = Self::eval_waveform_at_phase(p, eff_inc.abs(), pw, waveform);
-            let next_p = wrap_unit_phase(p + eff_inc);
-            self.phase = next_p;
-            self.last_synced_phase = next_p;
-            val
-        }
         #[cfg(not(feature = "mcu-lite"))]
-        {
-            self.sync_external_phase();
-            let eff_inc = if phase_inc.is_finite() {
-                if self.warmth > DRIFT_WARMTH_EPSILON {
-                    self.ensure_sample_rate_cached();
-                    phase_inc * self.compute_drift_mod(self.sample_rate_inv)
-                } else {
-                    phase_inc
-                }
+        self.sync_external_phase();
+        let eff_inc = if phase_inc.is_finite() {
+            if self.warmth > DRIFT_WARMTH_EPSILON {
+                self.ensure_sample_rate_cached();
+                phase_inc * self.compute_drift_mod(self.sample_rate_inv)
             } else {
-                0.0
-            };
-            let p = crate::fast_math::phase_u64_to_unit_f32(self.phase_u64);
-            let val = Self::eval_waveform_at_phase(p, eff_inc.abs(), pw, waveform);
-
+                phase_inc
+            }
+        } else {
+            0.0
+        };
+        #[cfg(feature = "mcu-lite")]
+        let p = self.phase;
+        #[cfg(not(feature = "mcu-lite"))]
+        let p = crate::fast_math::phase_u64_to_unit_f32(self.phase_u64);
+        let val = Self::eval_waveform_at_phase(p, eff_inc.abs(), pw, waveform);
+        #[cfg(feature = "mcu-lite")]
+        let next_p = wrap_unit_phase(p + eff_inc);
+        #[cfg(not(feature = "mcu-lite"))]
+        let next_p = {
             let inc_u64 = crate::fast_math::unit_f32_to_phase_u64(eff_inc);
             self.phase_u64 = self.phase_u64.wrapping_add(inc_u64);
-            let next_p = crate::fast_math::phase_u64_to_unit_f32(self.phase_u64);
-            self.phase = next_p;
-            self.last_synced_phase = next_p;
-            val
-        }
+            crate::fast_math::phase_u64_to_unit_f32(self.phase_u64)
+        };
+        self.phase = next_p;
+        self.last_synced_phase = next_p;
+        val
     }
 
     #[cfg(feature = "simd")]

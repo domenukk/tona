@@ -489,7 +489,7 @@ impl DrumMachineNode {
                 if let Err(e) = master_buf.mix_from(&p_buf, mix_g) {
                     crate::logging::error!("DrumMachine mix_from failed: {e:?}");
                 }
-                if self.mix_only {
+                if matches!(self.output_mode, super::DrumOutputMode::MixOnly) {
                     p_buf.recycle(pool);
                 } else {
                     output_batch.set(
@@ -504,7 +504,7 @@ impl DrumMachineNode {
                 {
                     clap_diffusers[slot].reset();
                 }
-                if !self.mix_only {
+                if !matches!(self.output_mode, super::DrumOutputMode::MixOnly) {
                     output_batch.set(Self::OUTPUT_PAD + i, crate::graph::DataValue::None, pool);
                 }
             }

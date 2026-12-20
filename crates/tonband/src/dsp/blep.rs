@@ -8,8 +8,6 @@
 //! distance to the nearest edge, so every oscillator that calls `poly_blep` benefits, and at the
 //! same C6 the worst alias drops to about -60 dBc (inharmonic-to-harmonic HF energy -41 dB).
 //!
-
-#![cfg_attr(feature = "mcu-lite", allow(dead_code))]
 //! The polynomial pieces were derived symbolically (`sympy`) from the Cox-de Boor form of the
 //! B-spline; the integral over the support is exactly 1 and the residual is exactly ±1/2 at the
 //! edge and 0 at ±4 samples.
@@ -33,6 +31,7 @@ const COEFF_COUNT: usize = 9;
 /// Offset that maps `x in [-4, 4)` onto the segment index `0..8`.
 const SEGMENT_INDEX_OFFSET: f32 = BLEP_HALF_SUPPORT;
 /// The unit step of a bipolar saw / pulse is 2.0, so the unit-step residual is doubled.
+#[cfg(any(not(feature = "mcu-lite"), feature = "simd"))]
 const BIPOLAR_STEP_HEIGHT: f32 = 2.0;
 
 /// Residual `R(x) = S(x) - u(x)` of the integrated septic B-spline, one polynomial per unit

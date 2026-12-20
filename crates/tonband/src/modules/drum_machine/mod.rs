@@ -243,8 +243,40 @@ pub struct DrumMachineNode {
     pub smoother_initialized: bool,
     max_synth_voices: usize,
     max_active_samples: usize,
-    mix_only: bool,
+    output_mode: DrumOutputMode,
 }
+
+/// Output routing mode for [`DrumMachineNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum DrumOutputMode {
+    /// Emit both the stereo mix (`out`) and all 16 per-pad outputs (`pad_0..pad_15`).
+    #[default]
+    AllPads,
+    /// Emit only the stereo mix (`out`) and immediately recycle per-pad scratch buffers.
+    MixOnly,
+}
+
+/// Static allocation and output configuration for [`DrumMachineNode`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct DrumMachineConfig {
+    /// Maximum simultaneous active (non-releasing) synth voices (clamped to `1..=MAX_DRUM_SYNTH_VOICES`).
+    pub max_synth_voices: usize,
+    /// Maximum simultaneous active (non-fading) sample playbacks (clamped to `1..=MAX_DRUM_ACTIVE_SAMPLES`).
+    pub max_active_samples: usize,
+    /// Whether individual per-pad output ports are populated or immediately recycled.
+    pub output_mode: DrumOutputMode,
+}
+
+impl Default for DrumMachineConfig {
+    fn default() -> Self {
+        Self {
+            max_synth_voices: MAX_DRUM_SYNTH_VOICES,
+            max_active_samples: MAX_DRUM_ACTIVE_SAMPLES,
+            output_mode: DrumOutputMode::AllPads,
+        }
+    }
+}
+
 impl core::ops::Deref for DrumMachineNode {
     type Target = DrumPadBank;
 
@@ -266,30 +298,31 @@ impl core::fmt::Debug for DrumMachineNode {
             .field("active_samples", &self.active_samples.len())
             .field("max_synth_voices", &self.max_synth_voices)
             .field("max_active_samples", &self.max_active_samples)
-            .field("mix_only", &self.mix_only)
+            .field("output_mode", &self.output_mode)
             .finish_non_exhaustive()
     }
 }
 impl Default for DrumMachineNode {
     fn default() -> Self {
-        Self::with_voice_limits(MAX_DRUM_SYNTH_VOICES, MAX_DRUM_ACTIVE_SAMPLES)
+        Self::with_config(DrumMachineConfig::default())
     }
 }
 impl DrumMachineNode {
-    /// Creates a drum machine with default platform voice and sample limits.
+    /// Creates a drum machine with default platform configuration.
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Creates a drum machine with explicit synth-voice and active-sample polyphony limits.
+    /// Creates a drum machine with explicit allocation limits and output routing mode.
     ///
-    /// Limits are clamped to `1..=MAX_DRUM_SYNTH_VOICES` and `1..=MAX_DRUM_ACTIVE_SAMPLES`,
-    /// and internal fade/drift slots are pre-allocated once (zero real-time allocations).
+    /// Polyphony limits are clamped to `1..=MAX_DRUM_SYNTH_VOICES` and
+    /// `1..=MAX_DRUM_ACTIVE_SAMPLES`, and internal fade/drift slots are pre-allocated once
+    /// (zero real-time allocations).
     #[must_use]
-    pub fn with_voice_limits(max_synth_voices: usize, max_active_samples: usize) -> Self {
-        let max_synth_voices = max_synth_voices.clamp(1, MAX_DRUM_SYNTH_VOICES);
-        let max_active_samples = max_active_samples.clamp(1, MAX_DRUM_ACTIVE_SAMPLES);
+    pub fn with_config(config: DrumMachineConfig) -> Self {
+        let max_synth_voices = config.max_synth_voices.clamp(1, MAX_DRUM_SYNTH_VOICES);
+        let max_active_samples = config.max_active_samples.clamp(1, MAX_DRUM_ACTIVE_SAMPLES);
         let voice_slots = max_synth_voices * 2;
         let sample_slots = max_active_samples * 2;
         Self {
@@ -316,16 +349,8 @@ impl DrumMachineNode {
             smoother_initialized: false,
             max_synth_voices,
             max_active_samples,
-            mix_only: false,
+            output_mode: config.output_mode,
         }
-    }
-
-    /// When enabled, only the stereo mix output (`out`) is emitted and individual pad buffers
-    /// are immediately recycled to the buffer pool.
-    #[must_use]
-    pub const fn with_mix_only(mut self, mix_only: bool) -> Self {
-        self.mix_only = mix_only;
-        self
     }
 
     #[inline]
@@ -993,7 +1018,11 @@ impl DrumMachineNode {
             crate::graph::Param::constant(self.gain)
         };
 
-        let out_cap = if self.mix_only { 1 } else { Self::OUTPUT_COUNT };
+        let out_cap = if matches!(self.output_mode, DrumOutputMode::MixOnly) {
+            1
+        } else {
+            Self::OUTPUT_COUNT
+        };
         let mut output_batch = crate::graph::DataBatch::with_capacity_and_pool(out_cap, pool);
         let mix_ctx = DrumMixRouteCtx {
             gain_param,

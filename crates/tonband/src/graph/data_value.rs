@@ -224,14 +224,16 @@ impl DataValue {
     /// Scrubs non-finite (`NaN` / `±Inf`) samples in `Audio` / `Automation` buffers to `0.0`
     /// and replaces non-finite `Control` values with `DataValue::None` so corrupted scalars
     /// never poison downstream DSP nodes or escape onto output ports.
-    #[cfg_attr(feature = "mcu-lite", allow(clippy::missing_const_for_fn))]
+    #[cfg(feature = "mcu-lite")]
+    #[inline]
+    pub const fn sanitize_non_finite_in_batch(&mut self) {}
+
+    /// Scrubs non-finite (`NaN` / `±Inf`) samples in `Audio` / `Automation` buffers to `0.0`
+    /// and replaces non-finite `Control` values with `DataValue::None` so corrupted scalars
+    /// never poison downstream DSP nodes or escape onto output ports.
+    #[cfg(not(feature = "mcu-lite"))]
     #[inline]
     pub fn sanitize_non_finite_in_batch(&mut self) {
-        #[cfg(feature = "mcu-lite")]
-        {
-            let _ = self;
-        }
-        #[cfg(not(feature = "mcu-lite"))]
         match self {
             Self::Audio(buf) => buf.sanitize_non_finite(),
             Self::Automation(buf) => buf.audio.sanitize_non_finite(),
@@ -242,8 +244,13 @@ impl DataValue {
 }
 
 impl From<AudioBuffer> for DataValue {
-    fn from(#[allow(unused_mut)] mut v: AudioBuffer) -> Self {
-        #[cfg(not(feature = "mcu-lite"))]
+    #[cfg(feature = "mcu-lite")]
+    fn from(v: AudioBuffer) -> Self {
+        Self::Audio(v)
+    }
+
+    #[cfg(not(feature = "mcu-lite"))]
+    fn from(mut v: AudioBuffer) -> Self {
         v.sanitize_non_finite();
         Self::Audio(v)
     }
