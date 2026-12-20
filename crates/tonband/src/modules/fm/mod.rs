@@ -663,7 +663,6 @@ impl FmSynthNode {
 
         let mut out_buf = pool.get_audio_buffer(frames, context.channels);
         let raw_out = out_buf.as_raw_mut();
-        raw_out.fill(0.0);
 
         let mut lfo_buf = pool.get_audio_buffer(frames, 1);
         let lfo_raw = lfo_buf.as_raw_mut();

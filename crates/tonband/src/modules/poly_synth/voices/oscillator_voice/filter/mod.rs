@@ -1,3 +1,5 @@
+#![cfg_attr(feature = "mcu-lite", allow(dead_code))]
+
 #[cfg(all(feature = "simd", not(feature = "embedded-dsp")))]
 use wide::f32x8;
 
@@ -129,11 +131,20 @@ pub const fn next_oversample_rate(
     current_timbre: f32,
     resonance: f32,
 ) -> bool {
-    let eff = effective_nonlinear_filter_drive(filter_type, waveform, current_timbre, resonance);
-    let threshold = oversample_drive_min(filter_type);
-    match current {
-        OversampleGateState::Uninitialized | OversampleGateState::Rate1x => eff > threshold,
-        OversampleGateState::Rate2x => eff >= threshold - OVERSAMPLE_HYSTERESIS,
+    #[cfg(feature = "mcu-lite")]
+    {
+        let _ = (current, filter_type, waveform, current_timbre, resonance);
+        false
+    }
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        let eff =
+            effective_nonlinear_filter_drive(filter_type, waveform, current_timbre, resonance);
+        let threshold = oversample_drive_min(filter_type);
+        match current {
+            OversampleGateState::Uninitialized | OversampleGateState::Rate1x => eff > threshold,
+            OversampleGateState::Rate2x => eff >= threshold - OVERSAMPLE_HYSTERESIS,
+        }
     }
 }
 

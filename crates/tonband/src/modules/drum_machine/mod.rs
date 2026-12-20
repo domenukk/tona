@@ -241,6 +241,9 @@ pub struct DrumMachineNode {
     pub smoothed_gain: f32,
     pub smoothed_pan: f32,
     pub smoother_initialized: bool,
+    max_synth_voices: usize,
+    max_active_samples: usize,
+    mix_only: bool,
 }
 impl core::ops::Deref for DrumMachineNode {
     type Target = DrumPadBank;
@@ -261,20 +264,43 @@ impl core::fmt::Debug for DrumMachineNode {
         f.debug_struct("DrumMachineNode")
             .field("voices", &self.voices.len())
             .field("active_samples", &self.active_samples.len())
+            .field("max_synth_voices", &self.max_synth_voices)
+            .field("max_active_samples", &self.max_active_samples)
+            .field("mix_only", &self.mix_only)
             .finish_non_exhaustive()
     }
 }
 impl Default for DrumMachineNode {
     fn default() -> Self {
+        Self::with_voice_limits(MAX_DRUM_SYNTH_VOICES, MAX_DRUM_ACTIVE_SAMPLES)
+    }
+}
+impl DrumMachineNode {
+    /// Creates a drum machine with default platform voice and sample limits.
+    #[must_use]
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Creates a drum machine with explicit synth-voice and active-sample polyphony limits.
+    ///
+    /// Limits are clamped to `1..=MAX_DRUM_SYNTH_VOICES` and `1..=MAX_DRUM_ACTIVE_SAMPLES`,
+    /// and internal fade/drift slots are pre-allocated once (zero real-time allocations).
+    #[must_use]
+    pub fn with_voice_limits(max_synth_voices: usize, max_active_samples: usize) -> Self {
+        let max_synth_voices = max_synth_voices.clamp(1, MAX_DRUM_SYNTH_VOICES);
+        let max_active_samples = max_active_samples.clamp(1, MAX_DRUM_ACTIVE_SAMPLES);
+        let voice_slots = max_synth_voices * 2;
+        let sample_slots = max_active_samples * 2;
         Self {
-            voices: Vec::with_capacity(MAX_DRUM_VOICE_SLOTS),
+            voices: Vec::with_capacity(voice_slots),
             samples: HashMap::with_capacity(SAMPLE_MAP_PREALLOC_CAPACITY),
             sample_channels: HashMap::with_capacity(SAMPLE_MAP_PREALLOC_CAPACITY),
             pad_articulations: Box::new(core::array::from_fn(|_| DrumPadArticulation::default())),
-            pad_bank: Box::default(),
-            active_samples: Vec::with_capacity(MAX_DRUM_SAMPLE_SLOTS),
-            finished_indices_scratch: Vec::with_capacity(MAX_DRUM_VOICE_SLOTS),
-            finished_samples_scratch: Vec::with_capacity(MAX_DRUM_SAMPLE_SLOTS),
+            pad_bank: Box::new(DrumPadBank::with_slot_capacities(voice_slots, sample_slots)),
+            active_samples: Vec::with_capacity(sample_slots),
+            finished_indices_scratch: Vec::with_capacity(voice_slots),
+            finished_samples_scratch: Vec::with_capacity(sample_slots),
             pending_midi: Vec::with_capacity(64),
             render_scratch: Some(Box::new(DrumRenderScratch::new())),
             sample_rate: crate::constants::DEFAULT_SAMPLE_RATE,
@@ -288,14 +314,30 @@ impl Default for DrumMachineNode {
             smoothed_gain: 1.0,
             smoothed_pan: 0.0,
             smoother_initialized: false,
+            max_synth_voices,
+            max_active_samples,
+            mix_only: false,
         }
     }
-}
-impl DrumMachineNode {
-    /// `new(sample_rate` function.
+
+    /// When enabled, only the stereo mix output (`out`) is emitted and individual pad buffers
+    /// are immediately recycled to the buffer pool.
     #[must_use]
-    pub fn new() -> Self {
-        Self::default()
+    pub const fn with_mix_only(mut self, mix_only: bool) -> Self {
+        self.mix_only = mix_only;
+        self
+    }
+
+    #[inline]
+    #[must_use]
+    const fn max_voice_slots(&self) -> usize {
+        self.max_synth_voices * 2
+    }
+
+    #[inline]
+    #[must_use]
+    const fn max_sample_slots(&self) -> usize {
+        self.max_active_samples * 2
     }
 
     pub const fn set_sample_rate(&mut self, sample_rate: f32) {
@@ -335,8 +377,10 @@ impl DrumMachineNode {
 
     fn push_or_evict_sample(&mut self, sample: ActiveDrumSample, drift: DrumHitDriftFactors) {
         let sample_rate = self.sample_rate;
+        let max_active = self.max_active_samples;
+        let max_slots = self.max_sample_slots();
         let non_fading = self.active_samples.iter().filter(|s| !s.fading).count();
-        if non_fading >= MAX_DRUM_ACTIVE_SAMPLES
+        if non_fading >= max_active
             && let Some(victim) = self.active_samples.iter_mut().find(|s| !s.fading)
         {
             victim.begin_fade_out(sample_rate);
@@ -356,7 +400,7 @@ impl DrumMachineNode {
             self.pad_bank.sample_drifts[slot] = drift;
             return;
         }
-        if self.active_samples.len() < MAX_DRUM_SAMPLE_SLOTS {
+        if self.active_samples.len() < max_slots {
             let slot = self.active_samples.len();
             self.active_samples.push(sample);
             self.pad_bank.sample_drifts[slot] = drift;
@@ -387,12 +431,14 @@ impl DrumMachineNode {
         init_comp: f32,
     ) {
         let sample_rate = self.sample_rate;
+        let max_synth = self.max_synth_voices;
+        let max_slots = self.max_voice_slots();
         let non_releasing = self
             .voices
             .iter()
             .filter(|(v, ..)| v.amp_env().state != crate::dsp::envelope::EnvelopeState::Release)
             .count();
-        if non_releasing >= MAX_DRUM_SYNTH_VOICES
+        if non_releasing >= max_synth
             && let Some((victim, ..)) = self
                 .voices
                 .iter_mut()
@@ -423,7 +469,7 @@ impl DrumMachineNode {
             self.pad_bank.voice_comp_smooth[slot] = init_comp;
             return;
         }
-        if self.voices.len() < MAX_DRUM_VOICE_SLOTS {
+        if self.voices.len() < max_slots {
             let slot = self.voices.len();
             self.voices.push(entry);
             self.pad_bank.voice_drifts[slot] = drift;
@@ -797,11 +843,11 @@ impl DrumMachineNode {
         self.pending_midi.clear();
         self.pad_bank.pad_rng_states = initial_pad_rng_states();
         self.pad_bank.pad_drift_counters = [0; DRUM_PAD_COUNT];
-        self.pad_bank.voice_drifts = [DrumHitDriftFactors::UNITY; MAX_DRUM_VOICE_SLOTS];
-        self.pad_bank.voice_vel_norms = [NOMINAL_VEL_NORM; MAX_DRUM_VOICE_SLOTS];
-        self.pad_bank.voice_comp_lp = [[0.0; 3]; MAX_DRUM_VOICE_SLOTS];
-        self.pad_bank.voice_comp_smooth = [0.0; MAX_DRUM_VOICE_SLOTS];
-        self.pad_bank.sample_drifts = [DrumHitDriftFactors::UNITY; MAX_DRUM_SAMPLE_SLOTS];
+        self.pad_bank.voice_drifts.fill(DrumHitDriftFactors::UNITY);
+        self.pad_bank.voice_vel_norms.fill(NOMINAL_VEL_NORM);
+        self.pad_bank.voice_comp_lp.fill([0.0; 3]);
+        self.pad_bank.voice_comp_smooth.fill(0.0);
+        self.pad_bank.sample_drifts.fill(DrumHitDriftFactors::UNITY);
         if let Some(scratch) = self.render_scratch.as_deref_mut() {
             scratch.reset_clap_diffusers();
         }
@@ -895,7 +941,11 @@ impl DrumMachineNode {
         scratch.pad_cv.populate_from_batch(&mut inputs, pool);
         self.partition_pending_midi(frames, &mut scratch.block_midi);
 
-        let max_voices = if context.budget_exceeded() { 4 } else { 32 };
+        let max_voices = if context.budget_exceeded() {
+            self.max_synth_voices.min(4)
+        } else {
+            self.max_synth_voices
+        };
         let safe_master_tune = if self.master_tune.is_finite() {
             self.master_tune.clamp(ZERO_GAIN, UNITY_GAIN)
         } else {
@@ -943,8 +993,8 @@ impl DrumMachineNode {
             crate::graph::Param::constant(self.gain)
         };
 
-        let mut output_batch =
-            crate::graph::DataBatch::with_capacity_and_pool(Self::OUTPUT_COUNT, pool);
+        let out_cap = if self.mix_only { 1 } else { Self::OUTPUT_COUNT };
+        let mut output_batch = crate::graph::DataBatch::with_capacity_and_pool(out_cap, pool);
         let mix_ctx = DrumMixRouteCtx {
             gain_param,
             pad_cv: &scratch.pad_cv,

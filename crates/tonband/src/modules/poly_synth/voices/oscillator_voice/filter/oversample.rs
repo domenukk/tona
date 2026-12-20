@@ -2,6 +2,11 @@
 //! (`resample::polyphase_iir`, 16th-order Cauer elliptic `> 106 dB` stopband, `< 0.001 dB` ripple
 //! to `0.445 fs`) for both mono and true stereo unison voice channels.
 
+#![cfg_attr(
+    feature = "mcu-lite",
+    allow(dead_code, unused_variables, unused_imports)
+)]
+
 #[cfg(all(feature = "simd", not(feature = "embedded-dsp")))]
 use wide::f32x8;
 
@@ -243,6 +248,7 @@ fn step_channel_scalar_impl(
     (use_2x, entering_2x_mid_note): (bool, bool),
 ) -> f32 {
     let drive_f32 = geometric_drive(spec.waveform, spec.current_timbre);
+    #[cfg(not(feature = "mcu-lite"))]
     if use_2x {
         if entering_2x_mid_note {
             ch.oversampler.prime_dc(*ch.prev_input, *ch.prev_output);
@@ -274,23 +280,23 @@ fn step_channel_scalar_impl(
             OscillatorVoice::saturate_voice(y1, spec.waveform, spec.unison, spec.current_timbre);
         let out = ch.oversampler.down.process_pair(s0, s1);
         *ch.prev_output = out;
-        out
-    } else {
-        *ch.prev_input = input;
-        let y = step_single_raw_sample(
-            ch.state,
-            input,
-            fc,
-            q,
-            spec.sr_inv,
-            spec.filter_type,
-            drive_f32,
-        );
-        let out =
-            OscillatorVoice::saturate_voice(y, spec.waveform, spec.unison, spec.current_timbre);
-        *ch.prev_output = out;
-        out
+        return out;
     }
+    #[cfg(feature = "mcu-lite")]
+    let _ = (use_2x, entering_2x_mid_note);
+    *ch.prev_input = input;
+    let y = step_single_raw_sample(
+        ch.state,
+        input,
+        fc,
+        q,
+        spec.sr_inv,
+        spec.filter_type,
+        drive_f32,
+    );
+    let out = OscillatorVoice::saturate_voice(y, spec.waveform, spec.unison, spec.current_timbre);
+    *ch.prev_output = out;
+    out
 }
 
 fn apply_svf_lp_block_8(
@@ -673,60 +679,69 @@ fn filter_channel_block_8_with_gate(
         saturate_block_8_1x(buf, spec);
     };
 
-    match (prev_gate, next_2x) {
-        (OversampleGateState::Rate1x, true) => {
-            let mut old_arr = *arr;
-            let mut old_state = ch.state.clone();
-            let mut old_prev_in = *ch.prev_input;
-            run_1x(&mut old_state, &mut old_prev_in, &mut old_arr);
-            ch.oversampler.prime_dc(*ch.prev_input, *ch.prev_output);
-            filter_channel_block_8_oversampled_2x(
-                ch.state,
-                ch.oversampler,
-                ch.prev_input,
-                arr,
-                fc_lanes,
-                spec,
-            );
-            for (lane, (new_s, old_s)) in arr.iter_mut().zip(old_arr.iter()).enumerate() {
-                let alpha = (lane as f32 + 1.0) * SUBBLOCK_XFADE_INV_LEN;
-                *new_s = old_s + (*new_s - old_s) * alpha;
-            }
-        }
-        (OversampleGateState::Rate2x, false) => {
-            let mut old_arr = *arr;
-            let mut old_state = ch.state.clone();
-            let mut old_os = *ch.oversampler;
-            let mut old_prev_in = *ch.prev_input;
-            filter_channel_block_8_oversampled_2x(
-                &mut old_state,
-                &mut old_os,
-                &mut old_prev_in,
-                &mut old_arr,
-                fc_lanes,
-                spec,
-            );
-            run_1x(ch.state, ch.prev_input, arr);
-            for (lane, (new_s, old_s)) in arr.iter_mut().zip(old_arr.iter()).enumerate() {
-                let alpha = (lane as f32 + 1.0) * SUBBLOCK_XFADE_INV_LEN;
-                *new_s = old_s + (*new_s - old_s) * alpha;
-            }
-        }
-        (_, true) => {
-            filter_channel_block_8_oversampled_2x(
-                ch.state,
-                ch.oversampler,
-                ch.prev_input,
-                arr,
-                fc_lanes,
-                spec,
-            );
-        }
-        (_, false) => {
-            run_1x(ch.state, ch.prev_input, arr);
-        }
+    #[cfg(feature = "mcu-lite")]
+    {
+        let _ = (prev_gate, next_2x);
+        run_1x(ch.state, ch.prev_input, arr);
+        *ch.prev_output = arr[7];
     }
-    *ch.prev_output = arr[7];
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        match (prev_gate, next_2x) {
+            (OversampleGateState::Rate1x, true) => {
+                let mut old_arr = *arr;
+                let mut old_state = ch.state.clone();
+                let mut old_prev_in = *ch.prev_input;
+                run_1x(&mut old_state, &mut old_prev_in, &mut old_arr);
+                ch.oversampler.prime_dc(*ch.prev_input, *ch.prev_output);
+                filter_channel_block_8_oversampled_2x(
+                    ch.state,
+                    ch.oversampler,
+                    ch.prev_input,
+                    arr,
+                    fc_lanes,
+                    spec,
+                );
+                for (lane, (new_s, old_s)) in arr.iter_mut().zip(old_arr.iter()).enumerate() {
+                    let alpha = (lane as f32 + 1.0) * SUBBLOCK_XFADE_INV_LEN;
+                    *new_s = old_s + (*new_s - old_s) * alpha;
+                }
+            }
+            (OversampleGateState::Rate2x, false) => {
+                let mut old_arr = *arr;
+                let mut old_state = ch.state.clone();
+                let mut old_os = *ch.oversampler;
+                let mut old_prev_in = *ch.prev_input;
+                filter_channel_block_8_oversampled_2x(
+                    &mut old_state,
+                    &mut old_os,
+                    &mut old_prev_in,
+                    &mut old_arr,
+                    fc_lanes,
+                    spec,
+                );
+                run_1x(ch.state, ch.prev_input, arr);
+                for (lane, (new_s, old_s)) in arr.iter_mut().zip(old_arr.iter()).enumerate() {
+                    let alpha = (lane as f32 + 1.0) * SUBBLOCK_XFADE_INV_LEN;
+                    *new_s = old_s + (*new_s - old_s) * alpha;
+                }
+            }
+            (_, true) => {
+                filter_channel_block_8_oversampled_2x(
+                    ch.state,
+                    ch.oversampler,
+                    ch.prev_input,
+                    arr,
+                    fc_lanes,
+                    spec,
+                );
+            }
+            (_, false) => {
+                run_1x(ch.state, ch.prev_input, arr);
+            }
+        }
+        *ch.prev_output = arr[7];
+    }
 }
 
 impl OscillatorVoice {

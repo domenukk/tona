@@ -546,7 +546,6 @@ impl SynthNode {
 
         let mut out_buf = pool.get_audio_buffer(frames, channels);
         let o_raw = out_buf.as_raw_mut();
-        o_raw.fill(ZERO_F32);
 
         let cutoff_in = inputs.cutoff.as_option_slice();
         let res_in = inputs.resonance.as_option_slice();

@@ -157,6 +157,12 @@ fundsp-drums = []
 # An optimization flag that strips out oversampling and complex algorithms for MCUs.
 embedded-dsp = []
 
+# Ultra-lightweight MCU DSP mode: strips 2x oversampling in FM/nonlinear filters,
+# uses 4-pt Hermite interpolation and 2-pt PolyBLEP, uses direct f32 phase
+# accumulation in LiteOscillator, outlines heavy voice waveforms for XIP icache,
+# and skips redundant batch NaN sanitization. Leaves default/desktop builds unchanged.
+mcu-lite = ["embedded-dsp"]
+
 # Enables aggressive buffer pool leak detection with backtraces
 leak-detection = []
 

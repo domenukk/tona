@@ -333,7 +333,7 @@ const MAX_VEL_CLAMP: f32 = 1.25;
 const CC74_MIN_CUTOFF_HZ: f32 = 250.0;
 const CC74_MAX_CUTOFF_HZ: f32 = 12_000.0;
 const CC74_DEFAULT_MID_HZ: f32 = 1_732.050_8;
-const OVERSAMPLE_FACTOR: f32 = 2.0;
+const OVERSAMPLE_FACTOR: f32 = if cfg!(feature = "mcu-lite") { 1.0 } else { 2.0 };
 const DECLICK_TAU_SEC: f32 = 0.0008;
 const FM_GLIDE_TAU_SCALE: f32 = 0.25;
 pub(super) const FM_GLIDE_ACTIVE_EPSILON: f32 = 1.0e-4;
@@ -818,6 +818,7 @@ impl super::FmSynthNode {
         out
     }
 
+    #[cfg_attr(feature = "mcu-lite", allow(dead_code))]
     fn synthesize_scalar_voice_chunk(
         voice: &mut FmSynthVoice,
         params: &mut FmVoiceParams,
@@ -937,6 +938,107 @@ impl super::FmSynthNode {
         }
     }
 
+    #[cfg(feature = "mcu-lite")]
+    fn synthesize_scalar_voice_chunk_1x(
+        voice: &mut FmSynthVoice,
+        params: &mut FmVoiceParams,
+        setup: &FmVoiceResolvedSetup,
+        static_phase_incs: ([u64; 4], [f32; 4]),
+        frame_base: usize,
+        chunk_len: usize,
+        out: &mut [f32],
+    ) {
+        use super::LFO_PITCH_SEMITONES;
+        let cross_mod_active = params.cross_mod_depth > super::CROSS_MOD_ACTIVE_EPSILON;
+        let pitch_lfo_active = params.lfo_dest == super::FmLfoDest::Pitch;
+        let op_ratios = core::array::from_fn(|k| voice.operators[k].ratio);
+        let op_offsets = core::array::from_fn(|k| voice.operators[k].offset);
+
+        for (j, out_sample) in out.iter_mut().enumerate().take(chunk_len) {
+            let i = frame_base + j;
+            let freq_slewing = (setup.base_freq - voice.current_freq).abs() > FREQ_SLEW_EPSILON;
+            if freq_slewing {
+                voice.current_freq += (setup.base_freq - voice.current_freq) * setup.declick_rate;
+            } else {
+                voice.current_freq = setup.base_freq;
+            }
+            let vibrato = if pitch_lfo_active && params.lfo_raw[i].abs() > f32::EPSILON {
+                crate::fast_math::semitone_ratio(params.lfo_raw[i] * LFO_PITCH_SEMITONES)
+            } else {
+                1.0
+            };
+
+            let (phase_incs_u64, phase_incs) =
+                if !freq_slewing && (vibrato - 1.0).abs() <= f32::EPSILON {
+                    static_phase_incs
+                } else {
+                    super::algorithms::compute_operator_phase_incs_u64(
+                        voice.current_freq * vibrato,
+                        setup.inv_2x_sample_rate,
+                        op_ratios,
+                        op_offsets.map(|off| off * vibrato),
+                    )
+                };
+
+            let cross_mod = if cross_mod_active {
+                let mut cm = [0.0f32; 4];
+                let mut other_count: u32 = 0;
+                for (other_idx, other_buf) in params.prev_voice_buffers.iter().enumerate() {
+                    if other_idx != params.voice_idx
+                        && let Some(other_frame) = other_buf.get(i)
+                    {
+                        cm[0] += other_frame[0];
+                        cm[1] += other_frame[1];
+                        cm[2] += other_frame[2];
+                        cm[3] += other_frame[3];
+                        other_count += 1;
+                    }
+                }
+                if other_count > 0 {
+                    let scale = params.cross_mod_depth / (other_count as f32);
+                    cm[0] *= scale;
+                    cm[1] *= scale;
+                    cm[2] *= scale;
+                    cm[3] *= scale;
+                }
+                cm
+            } else {
+                [0.0f32; 4]
+            };
+
+            let env_vals = core::array::from_fn(|k| {
+                if setup.op_env_needed[k] {
+                    voice.operators[k].env.process()
+                } else {
+                    0.0
+                }
+            });
+            let voice_fm_depth = setup.base_fm_depth * (1.0 + params.mod_env_amount * env_vals[0]);
+
+            let op_out = Self::eval_scalar_voice_substep(
+                voice,
+                params.matrix,
+                setup.op_active,
+                &phase_incs_u64,
+                &phase_incs,
+                (&cross_mod, voice_fm_depth),
+                &env_vals,
+            );
+
+            if cross_mod_active {
+                params.voice_op_buffer[i] =
+                    core::array::from_fn(|k| if setup.op_active[k] { op_out[k] } else { 0.0 });
+            }
+            let mut s = 0.0_f32;
+            for k in 0..4 {
+                if setup.op_active[k] && params.carriers[k] {
+                    s += op_out[k] * params.carrier_gains[k];
+                }
+            }
+            *out_sample = s;
+        }
+    }
+
     #[inline(never)]
     pub(super) fn process_voice(voice: &mut FmSynthVoice, params: &mut FmVoiceParams) {
         const CHUNK_SIZE: usize = 32;
@@ -978,20 +1080,35 @@ impl super::FmSynthNode {
         while chunk_start < slice_frames {
             let chunk_len = (slice_frames - chunk_start).min(CHUNK_SIZE);
             let frame_base = start_frame + chunk_start;
-            let mut oversampled = [0.0f32; CHUNK_SIZE * 2];
             let mut decimated = [0.0f32; CHUNK_SIZE];
-            Self::synthesize_scalar_voice_chunk(
-                voice,
-                params,
-                &setup,
-                static_phase_incs,
-                frame_base,
-                chunk_len,
-                &mut oversampled,
-            );
-            voice
-                .downsampler
-                .process_block(&oversampled[..2 * chunk_len], &mut decimated[..chunk_len]);
+            #[cfg(feature = "mcu-lite")]
+            {
+                Self::synthesize_scalar_voice_chunk_1x(
+                    voice,
+                    params,
+                    &setup,
+                    static_phase_incs,
+                    frame_base,
+                    chunk_len,
+                    &mut decimated,
+                );
+            }
+            #[cfg(not(feature = "mcu-lite"))]
+            {
+                let mut oversampled = [0.0f32; CHUNK_SIZE * 2];
+                Self::synthesize_scalar_voice_chunk(
+                    voice,
+                    params,
+                    &setup,
+                    static_phase_incs,
+                    frame_base,
+                    chunk_len,
+                    &mut oversampled,
+                );
+                voice
+                    .downsampler
+                    .process_block(&oversampled[..2 * chunk_len], &mut decimated[..chunk_len]);
+            }
             let mut post_ctx = FmPostFilterCtx {
                 lfo_raw: params.lfo_raw,
                 cutoff_curve: params.cutoff_curve,

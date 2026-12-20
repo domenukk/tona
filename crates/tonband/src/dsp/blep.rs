@@ -8,6 +8,8 @@
 //! distance to the nearest edge, so every oscillator that calls `poly_blep` benefits, and at the
 //! same C6 the worst alias drops to about -60 dBc (inharmonic-to-harmonic HF energy -41 dB).
 //!
+
+#![cfg_attr(feature = "mcu-lite", allow(dead_code))]
 //! The polynomial pieces were derived symbolically (`sympy`) from the Cox-de Boor form of the
 //! B-spline; the integral over the support is exactly 1 and the residual is exactly ±1/2 at the
 //! edge and 0 at ±4 samples.
@@ -203,20 +205,27 @@ pub fn two_point_bipolar_blep(t: f32, dt: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn bipolar_blep(t: f32, dt: f32) -> f32 {
-    if dt >= BLEP_NYQUIST_PHASE_INC {
-        return 0.0;
+    #[cfg(feature = "mcu-lite")]
+    {
+        two_point_bipolar_blep(t, dt)
     }
-    if dt > BLEP_MAX_PHASE_INC {
-        return two_point_bipolar_blep(t, dt);
-    }
-    let inc = dt.max(BLEP_MIN_PHASE_INC);
-    let reach = BLEP_HALF_SUPPORT * inc;
-    if t < reach {
-        BIPOLAR_STEP_HEIGHT * unit_step_residual(t / inc)
-    } else if t > 1.0 - reach {
-        BIPOLAR_STEP_HEIGHT * unit_step_residual((t - 1.0) / inc)
-    } else {
-        0.0
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        if dt >= BLEP_NYQUIST_PHASE_INC {
+            return 0.0;
+        }
+        if dt > BLEP_MAX_PHASE_INC {
+            return two_point_bipolar_blep(t, dt);
+        }
+        let inc = dt.max(BLEP_MIN_PHASE_INC);
+        let reach = BLEP_HALF_SUPPORT * inc;
+        if t < reach {
+            BIPOLAR_STEP_HEIGHT * unit_step_residual(t / inc)
+        } else if t > 1.0 - reach {
+            BIPOLAR_STEP_HEIGHT * unit_step_residual((t - 1.0) / inc)
+        } else {
+            0.0
+        }
     }
 }
 
