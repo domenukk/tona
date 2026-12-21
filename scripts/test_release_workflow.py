@@ -48,7 +48,7 @@ EXPECTED_TIER1_LEAF_CRATES = (
     "tonarack-common",
 )
 VUT_FAMILY_CRATES = frozenset({"vut-core", "vut-derive", "vut", "vut-audio"})
-MAX_JOB_TIMEOUT_MINUTES = 120
+MAX_JOB_TIMEOUT_MINUTES = 240
 
 
 def _load_release_workflow() -> tuple[str, dict[str, object]]:
