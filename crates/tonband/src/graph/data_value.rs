@@ -224,6 +224,14 @@ impl DataValue {
     /// Scrubs non-finite (`NaN` / `±Inf`) samples in `Audio` / `Automation` buffers to `0.0`
     /// and replaces non-finite `Control` values with `DataValue::None` so corrupted scalars
     /// never poison downstream DSP nodes or escape onto output ports.
+    #[cfg(feature = "mcu-lite")]
+    #[inline]
+    pub const fn sanitize_non_finite_in_batch(&mut self) {}
+
+    /// Scrubs non-finite (`NaN` / `±Inf`) samples in `Audio` / `Automation` buffers to `0.0`
+    /// and replaces non-finite `Control` values with `DataValue::None` so corrupted scalars
+    /// never poison downstream DSP nodes or escape onto output ports.
+    #[cfg(not(feature = "mcu-lite"))]
     #[inline]
     pub fn sanitize_non_finite_in_batch(&mut self) {
         match self {
@@ -236,6 +244,12 @@ impl DataValue {
 }
 
 impl From<AudioBuffer> for DataValue {
+    #[cfg(feature = "mcu-lite")]
+    fn from(v: AudioBuffer) -> Self {
+        Self::Audio(v)
+    }
+
+    #[cfg(not(feature = "mcu-lite"))]
     fn from(mut v: AudioBuffer) -> Self {
         v.sanitize_non_finite();
         Self::Audio(v)

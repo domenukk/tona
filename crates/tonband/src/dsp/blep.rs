@@ -31,6 +31,7 @@ const COEFF_COUNT: usize = 9;
 /// Offset that maps `x in [-4, 4)` onto the segment index `0..8`.
 const SEGMENT_INDEX_OFFSET: f32 = BLEP_HALF_SUPPORT;
 /// The unit step of a bipolar saw / pulse is 2.0, so the unit-step residual is doubled.
+#[cfg(any(not(feature = "mcu-lite"), feature = "simd"))]
 const BIPOLAR_STEP_HEIGHT: f32 = 2.0;
 
 /// Residual `R(x) = S(x) - u(x)` of the integrated septic B-spline, one polynomial per unit
@@ -203,20 +204,27 @@ pub fn two_point_bipolar_blep(t: f32, dt: f32) -> f32 {
 #[inline]
 #[must_use]
 pub fn bipolar_blep(t: f32, dt: f32) -> f32 {
-    if dt >= BLEP_NYQUIST_PHASE_INC {
-        return 0.0;
+    #[cfg(feature = "mcu-lite")]
+    {
+        two_point_bipolar_blep(t, dt)
     }
-    if dt > BLEP_MAX_PHASE_INC {
-        return two_point_bipolar_blep(t, dt);
-    }
-    let inc = dt.max(BLEP_MIN_PHASE_INC);
-    let reach = BLEP_HALF_SUPPORT * inc;
-    if t < reach {
-        BIPOLAR_STEP_HEIGHT * unit_step_residual(t / inc)
-    } else if t > 1.0 - reach {
-        BIPOLAR_STEP_HEIGHT * unit_step_residual((t - 1.0) / inc)
-    } else {
-        0.0
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        if dt >= BLEP_NYQUIST_PHASE_INC {
+            return 0.0;
+        }
+        if dt > BLEP_MAX_PHASE_INC {
+            return two_point_bipolar_blep(t, dt);
+        }
+        let inc = dt.max(BLEP_MIN_PHASE_INC);
+        let reach = BLEP_HALF_SUPPORT * inc;
+        if t < reach {
+            BIPOLAR_STEP_HEIGHT * unit_step_residual(t / inc)
+        } else if t > 1.0 - reach {
+            BIPOLAR_STEP_HEIGHT * unit_step_residual((t - 1.0) / inc)
+        } else {
+            0.0
+        }
     }
 }
 

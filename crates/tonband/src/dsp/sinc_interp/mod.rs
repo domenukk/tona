@@ -11,6 +11,7 @@ pub const BANDLIMITED_SINC_TIERS: usize = 8;
 /// Number of fractional phase subdivisions per tier in [`SINC_TABLE_BANDLIMITED`].
 pub const BANDLIMITED_SINC_PHASES: usize = 64;
 /// Number of unique half-symmetric phase rows (`0..=32`) per tier in [`SINC_TABLE_BANDLIMITED_HALF`].
+#[cfg(any(not(feature = "mcu-lite"), test))]
 const BANDLIMITED_HALF_PHASES: usize = BANDLIMITED_SINC_PHASES / 2 + 1;
 /// Number of taps per phase row in [`SINC_TABLE_BANDLIMITED`].
 pub const BANDLIMITED_SINC_TAPS: usize = 32;
@@ -22,8 +23,10 @@ pub const MIP_LEVELS: usize = 4;
 const MIP_FIR_TAPS: usize = 63;
 
 const SINC_LEFT_RADIUS: usize = 3;
+#[cfg(not(feature = "mcu-lite"))]
 const SINC_RIGHT_RADIUS: usize = 4;
 const BANDLIMITED_LEFT_RADIUS: usize = 15;
+#[cfg(not(feature = "mcu-lite"))]
 const BANDLIMITED_RIGHT_RADIUS: usize = 16;
 const HERMITE_LEFT_RADIUS: usize = 1;
 const HERMITE_RIGHT_RADIUS: usize = 2;
@@ -31,7 +34,9 @@ const HERMITE_TAPS: usize = 4;
 const BANDLIMITED_HALF_WIDTH: f64 = 16.0;
 const STEREO_CHANNELS: usize = 2;
 const MONO_CHANNELS: usize = 1;
+#[cfg(not(feature = "mcu-lite"))]
 const UNIT_STEP_EPSILON: f32 = 1.001;
+#[cfg(not(feature = "mcu-lite"))]
 const MAX_FRAC_CLAMP: f32 = 0.999_999;
 const Q32_FRAC_TO_Q24_SHIFT: u32 = 8;
 const Q24_INV_SCALE: f32 = 1.0 / 16_777_216.0;
@@ -237,6 +242,7 @@ const fn build_bandlimited_sinc_tier(
     tier_table
 }
 
+#[cfg(any(not(feature = "mcu-lite"), test))]
 const fn build_bandlimited_sinc_tier_half(
     tier: usize,
 ) -> [[f32; BANDLIMITED_SINC_TAPS]; BANDLIMITED_HALF_PHASES] {
@@ -301,6 +307,7 @@ pub static SINC_TABLE_BANDLIMITED: [[[f32; BANDLIMITED_SINC_TAPS]; BANDLIMITED_S
 /// Half-symmetric 8-tier $\times$ 33-phase $\times$ 32-tap `.rodata` LUT (`33 KiB`), exploiting
 /// exact time-reversal symmetry `row[64 - p][31 - t] == row[p][t]` so LTO `--gc-sections`
 /// reclaims `~31 KiB` of `.rodata` Flash and XIP cache footprint on embedded MCUs.
+#[cfg(any(not(feature = "mcu-lite"), test))]
 static SINC_TABLE_BANDLIMITED_HALF: [[[f32; BANDLIMITED_SINC_TAPS]; BANDLIMITED_HALF_PHASES];
     BANDLIMITED_SINC_TIERS] = [
     build_bandlimited_sinc_tier_half(0),
@@ -336,6 +343,7 @@ pub fn select_bandlimited_sinc_tier(step: f32) -> usize {
 
 #[inline]
 #[must_use]
+#[cfg(not(feature = "mcu-lite"))]
 fn phase_index_256(frac: f32) -> usize {
     let phase_f = frac.clamp(0.0, MAX_FRAC_CLAMP) * (SINC_PHASES as f32);
     (phase_f as usize).min(SINC_PHASES - 1)
@@ -343,6 +351,7 @@ fn phase_index_256(frac: f32) -> usize {
 
 #[inline]
 #[must_use]
+#[cfg(not(feature = "mcu-lite"))]
 fn phase_index_64(frac: f32) -> usize {
     let phase_f = frac.clamp(0.0, MAX_FRAC_CLAMP) * (BANDLIMITED_SINC_PHASES as f32);
     (phase_f as usize).min(BANDLIMITED_SINC_PHASES - 1)
@@ -350,6 +359,7 @@ fn phase_index_64(frac: f32) -> usize {
 
 #[inline(always)]
 #[must_use]
+#[cfg(any(not(feature = "mcu-lite"), test))]
 fn resolve_half_bandlimited_row(
     tier: usize,
     phase_idx: usize,
@@ -367,6 +377,7 @@ fn resolve_half_bandlimited_row(
 
 #[inline(always)]
 #[must_use]
+#[cfg(any(not(feature = "mcu-lite"), test))]
 const fn tap_weight(row: &[f32; BANDLIMITED_SINC_TAPS], t: usize, reversed: bool) -> f32 {
     if reversed {
         row[BANDLIMITED_SINC_TAPS - 1 - t]
@@ -377,16 +388,22 @@ const fn tap_weight(row: &[f32; BANDLIMITED_SINC_TAPS], t: usize, reversed: bool
 
 #[inline]
 #[must_use]
+#[cfg(not(feature = "mcu-lite"))]
 const fn clamped_tap_frame(idx: usize, tap: usize, left_radius: usize, max_frame: usize) -> usize {
     let raw = idx.saturating_add(tap).saturating_sub(left_radius);
     if raw > max_frame { max_frame } else { raw }
 }
 
-/// Evaluates 8-tap Kaiser-windowed sinc interpolation at integer frame `idx` and fractional
-/// offset `frac` (`[0.0, 1.0)`) on an interleaved multi-channel buffer.
+#[cfg(feature = "mcu-lite")]
 #[inline]
 #[must_use]
-pub fn sinc_interp_strided(data: &[f32], idx: usize, frac: f32, channels: usize, ch: usize) -> f32 {
+fn hermite_4pt_strided_fast(
+    data: &[f32],
+    idx: usize,
+    frac: f32,
+    channels: usize,
+    ch: usize,
+) -> f32 {
     if data.is_empty() || channels == 0 {
         return 0.0;
     }
@@ -394,39 +411,85 @@ pub fn sinc_interp_strided(data: &[f32], idx: usize, frac: f32, channels: usize,
     if total_frames == 0 {
         return 0.0;
     }
-    let taps = &SINC_TABLE_256X8[phase_index_256(frac)];
-
-    if channels == MONO_CHANNELS
-        && idx >= SINC_LEFT_RADIUS
-        && total_frames > SINC_RIGHT_RADIUS
-        && idx < total_frames - SINC_RIGHT_RADIUS
-    {
-        let win = &data[idx - SINC_LEFT_RADIUS..][..SINC_TAPS];
-        let mut acc0 = 0.0f32;
-        let mut acc1 = 0.0f32;
-        acc0 = win[0].fast_mul_add(taps[0], acc0);
-        acc1 = win[1].fast_mul_add(taps[1], acc1);
-        acc0 = win[2].fast_mul_add(taps[2], acc0);
-        acc1 = win[3].fast_mul_add(taps[3], acc1);
-        acc0 = win[4].fast_mul_add(taps[4], acc0);
-        acc1 = win[5].fast_mul_add(taps[5], acc1);
-        acc0 = win[6].fast_mul_add(taps[6], acc0);
-        acc1 = win[7].fast_mul_add(taps[7], acc1);
-        return acc0 + acc1;
-    }
-
+    let w0 = ((-0.5_f32).fast_mul_add(frac, 1.0).fast_mul_add(frac, -0.5)) * frac;
+    let w1 = (1.5_f32.fast_mul_add(frac, -2.5) * frac).fast_mul_add(frac, 1.0);
+    let w2 = ((-1.5_f32).fast_mul_add(frac, 2.0).fast_mul_add(frac, 0.5)) * frac;
+    let w3 = 0.5_f32.fast_mul_add(frac, -0.5) * frac * frac;
     let max_frame = total_frames - 1;
     let safe_ch = ch.min(channels - 1);
-    let mut acc = 0.0f32;
-
-    for (t, &weight) in taps.iter().enumerate() {
-        let frame_idx = clamped_tap_frame(idx, t, SINC_LEFT_RADIUS, max_frame);
-        let sample_idx = frame_idx * channels + safe_ch;
-        if let Some(&s) = data.get(sample_idx) {
-            acc = s.fast_mul_add(weight, acc);
-        }
+    if channels == MONO_CHANNELS
+        && idx >= HERMITE_LEFT_RADIUS
+        && total_frames > HERMITE_RIGHT_RADIUS
+        && idx < total_frames - HERMITE_RIGHT_RADIUS
+    {
+        let win = &data[idx - HERMITE_LEFT_RADIUS..][..HERMITE_TAPS];
+        return win[3].fast_mul_add(
+            w3,
+            win[2].fast_mul_add(w2, win[1].fast_mul_add(w1, win[0] * w0)),
+        );
     }
-    acc
+    let i0 = idx.saturating_sub(HERMITE_LEFT_RADIUS).min(max_frame) * channels + safe_ch;
+    let i1 = idx.min(max_frame) * channels + safe_ch;
+    let i2 = idx.saturating_add(1).min(max_frame) * channels + safe_ch;
+    let i3 = idx.saturating_add(HERMITE_RIGHT_RADIUS).min(max_frame) * channels + safe_ch;
+    data[i3].fast_mul_add(
+        w3,
+        data[i2].fast_mul_add(w2, data[i1].fast_mul_add(w1, data[i0] * w0)),
+    )
+}
+
+/// Evaluates 8-tap Kaiser-windowed sinc interpolation at integer frame `idx` and fractional
+/// offset `frac` (`[0.0, 1.0)`) on an interleaved multi-channel buffer.
+#[inline]
+#[must_use]
+pub fn sinc_interp_strided(data: &[f32], idx: usize, frac: f32, channels: usize, ch: usize) -> f32 {
+    #[cfg(feature = "mcu-lite")]
+    {
+        hermite_4pt_strided_fast(data, idx, frac, channels, ch)
+    }
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        if data.is_empty() || channels == 0 {
+            return 0.0;
+        }
+        let total_frames = data.len() / channels;
+        if total_frames == 0 {
+            return 0.0;
+        }
+        let taps = &SINC_TABLE_256X8[phase_index_256(frac)];
+
+        if channels == MONO_CHANNELS
+            && idx >= SINC_LEFT_RADIUS
+            && total_frames > SINC_RIGHT_RADIUS
+            && idx < total_frames - SINC_RIGHT_RADIUS
+        {
+            let win = &data[idx - SINC_LEFT_RADIUS..][..SINC_TAPS];
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            acc0 = win[0].fast_mul_add(taps[0], acc0);
+            acc1 = win[1].fast_mul_add(taps[1], acc1);
+            acc0 = win[2].fast_mul_add(taps[2], acc0);
+            acc1 = win[3].fast_mul_add(taps[3], acc1);
+            acc0 = win[4].fast_mul_add(taps[4], acc0);
+            acc1 = win[5].fast_mul_add(taps[5], acc1);
+            acc0 = win[6].fast_mul_add(taps[6], acc0);
+            acc1 = win[7].fast_mul_add(taps[7], acc1);
+            return acc0 + acc1;
+        }
+
+        let max_frame = total_frames - 1;
+        let safe_ch = ch.min(channels - 1);
+        let mut acc = 0.0f32;
+
+        for (t, &weight) in taps.iter().enumerate() {
+            let frame_idx = clamped_tap_frame(idx, t, SINC_LEFT_RADIUS, max_frame);
+            let sample_idx = frame_idx * channels + safe_ch;
+            if let Some(&s) = data.get(sample_idx) {
+                acc = s.fast_mul_add(weight, acc);
+            }
+        }
+        acc
+    }
 }
 
 /// Evaluates 8-tap Kaiser-windowed sinc interpolation on an interleaved stereo buffer.
@@ -435,53 +498,60 @@ pub fn sinc_interp_strided(data: &[f32], idx: usize, frac: f32, channels: usize,
 #[inline]
 #[must_use]
 pub fn sinc_interp_strided_stereo(data: &[f32], idx: usize, frac: f32) -> (f32, f32) {
-    let total_frames = data.len() / STEREO_CHANNELS;
-    if total_frames == 0 {
-        return (0.0, 0.0);
-    }
-    let taps = &SINC_TABLE_256X8[phase_index_256(frac)];
-
-    if idx >= SINC_LEFT_RADIUS
-        && total_frames > SINC_RIGHT_RADIUS
-        && idx < total_frames - SINC_RIGHT_RADIUS
+    #[cfg(feature = "mcu-lite")]
     {
-        let win =
-            &data[(idx - SINC_LEFT_RADIUS) * STEREO_CHANNELS..][..SINC_TAPS * STEREO_CHANNELS];
-        let mut l0 = 0.0f32;
-        let mut r0 = 0.0f32;
-        let mut l1 = 0.0f32;
-        let mut r1 = 0.0f32;
-        l0 = win[0].fast_mul_add(taps[0], l0);
-        r0 = win[1].fast_mul_add(taps[0], r0);
-        l1 = win[2].fast_mul_add(taps[1], l1);
-        r1 = win[3].fast_mul_add(taps[1], r1);
-        l0 = win[4].fast_mul_add(taps[2], l0);
-        r0 = win[5].fast_mul_add(taps[2], r0);
-        l1 = win[6].fast_mul_add(taps[3], l1);
-        r1 = win[7].fast_mul_add(taps[3], r1);
-        l0 = win[8].fast_mul_add(taps[4], l0);
-        r0 = win[9].fast_mul_add(taps[4], r0);
-        l1 = win[10].fast_mul_add(taps[5], l1);
-        r1 = win[11].fast_mul_add(taps[5], r1);
-        l0 = win[12].fast_mul_add(taps[6], l0);
-        r0 = win[13].fast_mul_add(taps[6], r0);
-        l1 = win[14].fast_mul_add(taps[7], l1);
-        r1 = win[15].fast_mul_add(taps[7], r1);
-        return (l0 + l1, r0 + r1);
+        hermite_4pt_stereo(data, idx, frac)
     }
-
-    let max_frame = total_frames - 1;
-    let mut acc_l = 0.0f32;
-    let mut acc_r = 0.0f32;
-    for (t, &w) in taps.iter().enumerate() {
-        let frame_idx = clamped_tap_frame(idx, t, SINC_LEFT_RADIUS, max_frame);
-        let pair_base = frame_idx * STEREO_CHANNELS;
-        if let Some(pair) = data.get(pair_base..pair_base + STEREO_CHANNELS) {
-            acc_l = pair[0].fast_mul_add(w, acc_l);
-            acc_r = pair[1].fast_mul_add(w, acc_r);
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        let total_frames = data.len() / STEREO_CHANNELS;
+        if total_frames == 0 {
+            return (0.0, 0.0);
         }
+        let taps = &SINC_TABLE_256X8[phase_index_256(frac)];
+
+        if idx >= SINC_LEFT_RADIUS
+            && total_frames > SINC_RIGHT_RADIUS
+            && idx < total_frames - SINC_RIGHT_RADIUS
+        {
+            let win =
+                &data[(idx - SINC_LEFT_RADIUS) * STEREO_CHANNELS..][..SINC_TAPS * STEREO_CHANNELS];
+            let mut l0 = 0.0f32;
+            let mut r0 = 0.0f32;
+            let mut l1 = 0.0f32;
+            let mut r1 = 0.0f32;
+            l0 = win[0].fast_mul_add(taps[0], l0);
+            r0 = win[1].fast_mul_add(taps[0], r0);
+            l1 = win[2].fast_mul_add(taps[1], l1);
+            r1 = win[3].fast_mul_add(taps[1], r1);
+            l0 = win[4].fast_mul_add(taps[2], l0);
+            r0 = win[5].fast_mul_add(taps[2], r0);
+            l1 = win[6].fast_mul_add(taps[3], l1);
+            r1 = win[7].fast_mul_add(taps[3], r1);
+            l0 = win[8].fast_mul_add(taps[4], l0);
+            r0 = win[9].fast_mul_add(taps[4], r0);
+            l1 = win[10].fast_mul_add(taps[5], l1);
+            r1 = win[11].fast_mul_add(taps[5], r1);
+            l0 = win[12].fast_mul_add(taps[6], l0);
+            r0 = win[13].fast_mul_add(taps[6], r0);
+            l1 = win[14].fast_mul_add(taps[7], l1);
+            r1 = win[15].fast_mul_add(taps[7], r1);
+            return (l0 + l1, r0 + r1);
+        }
+
+        let max_frame = total_frames - 1;
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
+        for (t, &w) in taps.iter().enumerate() {
+            let frame_idx = clamped_tap_frame(idx, t, SINC_LEFT_RADIUS, max_frame);
+            let pair_base = frame_idx * STEREO_CHANNELS;
+            if let Some(pair) = data.get(pair_base..pair_base + STEREO_CHANNELS) {
+                acc_l = pair[0].fast_mul_add(w, acc_l);
+                acc_r = pair[1].fast_mul_add(w, acc_r);
+            }
+        }
+        (acc_l, acc_r)
     }
-    (acc_l, acc_r)
 }
 
 /// Evaluates 32-tap bandlimited Kaiser-windowed sinc interpolation on a mono buffer using a
@@ -492,51 +562,59 @@ pub fn sinc_interp_bandlimited_mono_with_tier(
     data: &[f32],
     idx: usize,
     frac: f32,
-    tier: usize,
+    #[cfg(not(feature = "mcu-lite"))] tier: usize,
+    #[cfg(feature = "mcu-lite")] _tier: usize,
 ) -> f32 {
-    let total_frames = data.len();
-    if total_frames == 0 {
-        return 0.0;
-    }
-    let (row, rev) = resolve_half_bandlimited_row(tier, phase_index_64(frac));
-
-    if idx >= BANDLIMITED_LEFT_RADIUS
-        && total_frames > BANDLIMITED_RIGHT_RADIUS
-        && idx < total_frames - BANDLIMITED_RIGHT_RADIUS
+    #[cfg(feature = "mcu-lite")]
     {
-        let win = &data[idx - BANDLIMITED_LEFT_RADIUS..][..BANDLIMITED_SINC_TAPS];
-        let (s_chunks, _) = win.as_chunks::<4>();
-        let (w_chunks, _) = row.as_chunks::<4>();
-        let mut acc0 = 0.0f32;
-        let mut acc1 = 0.0f32;
-        let mut acc2 = 0.0f32;
-        let mut acc3 = 0.0f32;
-        if rev {
-            for (ci, s) in s_chunks.iter().enumerate() {
-                let w = &w_chunks[7 - ci];
-                acc0 = s[0].fast_mul_add(w[3], acc0);
-                acc1 = s[1].fast_mul_add(w[2], acc1);
-                acc2 = s[2].fast_mul_add(w[1], acc2);
-                acc3 = s[3].fast_mul_add(w[0], acc3);
-            }
-        } else {
-            for (s, w) in s_chunks.iter().zip(w_chunks.iter()) {
-                acc0 = s[0].fast_mul_add(w[0], acc0);
-                acc1 = s[1].fast_mul_add(w[1], acc1);
-                acc2 = s[2].fast_mul_add(w[2], acc2);
-                acc3 = s[3].fast_mul_add(w[3], acc3);
-            }
+        hermite_4pt_strided_fast(data, idx, frac, MONO_CHANNELS, 0)
+    }
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        let total_frames = data.len();
+        if total_frames == 0 {
+            return 0.0;
         }
-        return (acc0 + acc1) + (acc2 + acc3);
-    }
+        let (row, rev) = resolve_half_bandlimited_row(tier, phase_index_64(frac));
 
-    let max_frame = total_frames - 1;
-    let mut acc = 0.0f32;
-    for t in 0..BANDLIMITED_SINC_TAPS {
-        let frame_idx = clamped_tap_frame(idx, t, BANDLIMITED_LEFT_RADIUS, max_frame);
-        acc = data[frame_idx].fast_mul_add(tap_weight(row, t, rev), acc);
+        if idx >= BANDLIMITED_LEFT_RADIUS
+            && total_frames > BANDLIMITED_RIGHT_RADIUS
+            && idx < total_frames - BANDLIMITED_RIGHT_RADIUS
+        {
+            let win = &data[idx - BANDLIMITED_LEFT_RADIUS..][..BANDLIMITED_SINC_TAPS];
+            let (s_chunks, _) = win.as_chunks::<4>();
+            let (w_chunks, _) = row.as_chunks::<4>();
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            let mut acc2 = 0.0f32;
+            let mut acc3 = 0.0f32;
+            if rev {
+                for (ci, s) in s_chunks.iter().enumerate() {
+                    let w = &w_chunks[7 - ci];
+                    acc0 = s[0].fast_mul_add(w[3], acc0);
+                    acc1 = s[1].fast_mul_add(w[2], acc1);
+                    acc2 = s[2].fast_mul_add(w[1], acc2);
+                    acc3 = s[3].fast_mul_add(w[0], acc3);
+                }
+            } else {
+                for (s, w) in s_chunks.iter().zip(w_chunks.iter()) {
+                    acc0 = s[0].fast_mul_add(w[0], acc0);
+                    acc1 = s[1].fast_mul_add(w[1], acc1);
+                    acc2 = s[2].fast_mul_add(w[2], acc2);
+                    acc3 = s[3].fast_mul_add(w[3], acc3);
+                }
+            }
+            return (acc0 + acc1) + (acc2 + acc3);
+        }
+
+        let max_frame = total_frames - 1;
+        let mut acc = 0.0f32;
+        for t in 0..BANDLIMITED_SINC_TAPS {
+            let frame_idx = clamped_tap_frame(idx, t, BANDLIMITED_LEFT_RADIUS, max_frame);
+            acc = data[frame_idx].fast_mul_add(tap_weight(row, t, rev), acc);
+        }
+        acc
     }
-    acc
 }
 
 /// Evaluates 32-tap bandlimited Kaiser-windowed sinc interpolation simultaneously on both channels
@@ -547,66 +625,74 @@ pub fn sinc_interp_bandlimited_stereo_with_tier(
     data: &[f32],
     idx: usize,
     frac: f32,
-    tier: usize,
+    #[cfg(not(feature = "mcu-lite"))] tier: usize,
+    #[cfg(feature = "mcu-lite")] _tier: usize,
 ) -> (f32, f32) {
-    let total_frames = data.len() / STEREO_CHANNELS;
-    if total_frames == 0 {
-        return (0.0, 0.0);
-    }
-    let (row, rev) = resolve_half_bandlimited_row(tier, phase_index_64(frac));
-
-    if idx >= BANDLIMITED_LEFT_RADIUS
-        && total_frames > BANDLIMITED_RIGHT_RADIUS
-        && idx < total_frames - BANDLIMITED_RIGHT_RADIUS
+    #[cfg(feature = "mcu-lite")]
     {
-        let win = &data[(idx - BANDLIMITED_LEFT_RADIUS) * STEREO_CHANNELS..]
-            [..BANDLIMITED_SINC_TAPS * STEREO_CHANNELS];
-        let (s_chunks, _) = win.as_chunks::<8>();
-        let (w_chunks, _) = row.as_chunks::<4>();
-        let mut acc_l0 = 0.0f32;
-        let mut acc_r0 = 0.0f32;
-        let mut acc_l1 = 0.0f32;
-        let mut acc_r1 = 0.0f32;
-        if rev {
-            for (ci, s) in s_chunks.iter().enumerate() {
-                let w = &w_chunks[7 - ci];
-                acc_l0 = s[0].fast_mul_add(w[3], acc_l0);
-                acc_r0 = s[1].fast_mul_add(w[3], acc_r0);
-                acc_l1 = s[2].fast_mul_add(w[2], acc_l1);
-                acc_r1 = s[3].fast_mul_add(w[2], acc_r1);
-                acc_l0 = s[4].fast_mul_add(w[1], acc_l0);
-                acc_r0 = s[5].fast_mul_add(w[1], acc_r0);
-                acc_l1 = s[6].fast_mul_add(w[0], acc_l1);
-                acc_r1 = s[7].fast_mul_add(w[0], acc_r1);
-            }
-        } else {
-            for (s, w) in s_chunks.iter().zip(w_chunks.iter()) {
-                acc_l0 = s[0].fast_mul_add(w[0], acc_l0);
-                acc_r0 = s[1].fast_mul_add(w[0], acc_r0);
-                acc_l1 = s[2].fast_mul_add(w[1], acc_l1);
-                acc_r1 = s[3].fast_mul_add(w[1], acc_r1);
-                acc_l0 = s[4].fast_mul_add(w[2], acc_l0);
-                acc_r0 = s[5].fast_mul_add(w[2], acc_r0);
-                acc_l1 = s[6].fast_mul_add(w[3], acc_l1);
-                acc_r1 = s[7].fast_mul_add(w[3], acc_r1);
-            }
-        }
-        return (acc_l0 + acc_l1, acc_r0 + acc_r1);
+        hermite_4pt_stereo(data, idx, frac)
     }
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        let total_frames = data.len() / STEREO_CHANNELS;
+        if total_frames == 0 {
+            return (0.0, 0.0);
+        }
+        let (row, rev) = resolve_half_bandlimited_row(tier, phase_index_64(frac));
 
-    let max_frame = total_frames - 1;
-    let mut acc_l = 0.0f32;
-    let mut acc_r = 0.0f32;
-    for t in 0..BANDLIMITED_SINC_TAPS {
-        let w = tap_weight(row, t, rev);
-        let frame_idx = clamped_tap_frame(idx, t, BANDLIMITED_LEFT_RADIUS, max_frame);
-        let pair_base = frame_idx * STEREO_CHANNELS;
-        if let Some(pair) = data.get(pair_base..pair_base + STEREO_CHANNELS) {
-            acc_l = pair[0].fast_mul_add(w, acc_l);
-            acc_r = pair[1].fast_mul_add(w, acc_r);
+        if idx >= BANDLIMITED_LEFT_RADIUS
+            && total_frames > BANDLIMITED_RIGHT_RADIUS
+            && idx < total_frames - BANDLIMITED_RIGHT_RADIUS
+        {
+            let win = &data[(idx - BANDLIMITED_LEFT_RADIUS) * STEREO_CHANNELS..]
+                [..BANDLIMITED_SINC_TAPS * STEREO_CHANNELS];
+            let (s_chunks, _) = win.as_chunks::<8>();
+            let (w_chunks, _) = row.as_chunks::<4>();
+            let mut acc_l0 = 0.0f32;
+            let mut acc_r0 = 0.0f32;
+            let mut acc_l1 = 0.0f32;
+            let mut acc_r1 = 0.0f32;
+            if rev {
+                for (ci, s) in s_chunks.iter().enumerate() {
+                    let w = &w_chunks[7 - ci];
+                    acc_l0 = s[0].fast_mul_add(w[3], acc_l0);
+                    acc_r0 = s[1].fast_mul_add(w[3], acc_r0);
+                    acc_l1 = s[2].fast_mul_add(w[2], acc_l1);
+                    acc_r1 = s[3].fast_mul_add(w[2], acc_r1);
+                    acc_l0 = s[4].fast_mul_add(w[1], acc_l0);
+                    acc_r0 = s[5].fast_mul_add(w[1], acc_r0);
+                    acc_l1 = s[6].fast_mul_add(w[0], acc_l1);
+                    acc_r1 = s[7].fast_mul_add(w[0], acc_r1);
+                }
+            } else {
+                for (s, w) in s_chunks.iter().zip(w_chunks.iter()) {
+                    acc_l0 = s[0].fast_mul_add(w[0], acc_l0);
+                    acc_r0 = s[1].fast_mul_add(w[0], acc_r0);
+                    acc_l1 = s[2].fast_mul_add(w[1], acc_l1);
+                    acc_r1 = s[3].fast_mul_add(w[1], acc_r1);
+                    acc_l0 = s[4].fast_mul_add(w[2], acc_l0);
+                    acc_r0 = s[5].fast_mul_add(w[2], acc_r0);
+                    acc_l1 = s[6].fast_mul_add(w[3], acc_l1);
+                    acc_r1 = s[7].fast_mul_add(w[3], acc_r1);
+                }
+            }
+            return (acc_l0 + acc_l1, acc_r0 + acc_r1);
         }
+
+        let max_frame = total_frames - 1;
+        let mut acc_l = 0.0f32;
+        let mut acc_r = 0.0f32;
+        for t in 0..BANDLIMITED_SINC_TAPS {
+            let w = tap_weight(row, t, rev);
+            let frame_idx = clamped_tap_frame(idx, t, BANDLIMITED_LEFT_RADIUS, max_frame);
+            let pair_base = frame_idx * STEREO_CHANNELS;
+            if let Some(pair) = data.get(pair_base..pair_base + STEREO_CHANNELS) {
+                acc_l = pair[0].fast_mul_add(w, acc_l);
+                acc_r = pair[1].fast_mul_add(w, acc_r);
+            }
+        }
+        (acc_l, acc_r)
     }
-    (acc_l, acc_r)
 }
 
 /// Evaluates bandlimited Kaiser-windowed sinc interpolation simultaneously on both channels of an
@@ -617,12 +703,25 @@ pub fn sinc_interp_bandlimited_stereo(
     data: &[f32],
     idx: usize,
     frac: f32,
-    step: f32,
+    #[cfg(not(feature = "mcu-lite"))] step: f32,
+    #[cfg(feature = "mcu-lite")] _step: f32,
 ) -> (f32, f32) {
-    if step <= UNIT_STEP_EPSILON {
-        return sinc_interp_strided_stereo(data, idx, frac);
+    #[cfg(feature = "mcu-lite")]
+    {
+        hermite_4pt_stereo(data, idx, frac)
     }
-    sinc_interp_bandlimited_stereo_with_tier(data, idx, frac, select_bandlimited_sinc_tier(step))
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        if step <= UNIT_STEP_EPSILON {
+            return sinc_interp_strided_stereo(data, idx, frac);
+        }
+        sinc_interp_bandlimited_stereo_with_tier(
+            data,
+            idx,
+            frac,
+            select_bandlimited_sinc_tier(step),
+        )
+    }
 }
 
 /// Evaluates 4-point 3rd-order Hermite interpolation on an interleaved stereo buffer.
@@ -683,60 +782,68 @@ pub fn sinc_interp_bandlimited_strided(
     frac: f32,
     channels: usize,
     ch: usize,
-    step: f32,
+    #[cfg(not(feature = "mcu-lite"))] step: f32,
+    #[cfg(feature = "mcu-lite")] _step: f32,
 ) -> f32 {
-    if step <= UNIT_STEP_EPSILON {
-        return sinc_interp_strided(data, idx, frac, channels, ch);
-    }
-    if data.is_empty() || channels == 0 {
-        return 0.0;
-    }
-    if channels == MONO_CHANNELS {
-        return sinc_interp_bandlimited_mono_with_tier(
-            data,
-            idx,
-            frac,
-            select_bandlimited_sinc_tier(step),
-        );
-    }
-    let total_frames = data.len() / channels;
-    if total_frames == 0 {
-        return 0.0;
-    }
-
-    let tier = select_bandlimited_sinc_tier(step);
-    let (row, rev) = resolve_half_bandlimited_row(tier, phase_index_64(frac));
-    let safe_ch = ch.min(channels - 1);
-
-    if channels == STEREO_CHANNELS
-        && idx >= BANDLIMITED_LEFT_RADIUS
-        && total_frames > BANDLIMITED_RIGHT_RADIUS
-        && idx < total_frames - BANDLIMITED_RIGHT_RADIUS
+    #[cfg(feature = "mcu-lite")]
     {
-        let win = &data[(idx - BANDLIMITED_LEFT_RADIUS) * STEREO_CHANNELS + safe_ch..];
-        let mut acc0 = 0.0f32;
-        let mut acc1 = 0.0f32;
+        hermite_4pt_strided_fast(data, idx, frac, channels, ch)
+    }
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        if step <= UNIT_STEP_EPSILON {
+            return sinc_interp_strided(data, idx, frac, channels, ch);
+        }
+        if data.is_empty() || channels == 0 {
+            return 0.0;
+        }
+        if channels == MONO_CHANNELS {
+            return sinc_interp_bandlimited_mono_with_tier(
+                data,
+                idx,
+                frac,
+                select_bandlimited_sinc_tier(step),
+            );
+        }
+        let total_frames = data.len() / channels;
+        if total_frames == 0 {
+            return 0.0;
+        }
+
+        let tier = select_bandlimited_sinc_tier(step);
+        let (row, rev) = resolve_half_bandlimited_row(tier, phase_index_64(frac));
+        let safe_ch = ch.min(channels - 1);
+
+        if channels == STEREO_CHANNELS
+            && idx >= BANDLIMITED_LEFT_RADIUS
+            && total_frames > BANDLIMITED_RIGHT_RADIUS
+            && idx < total_frames - BANDLIMITED_RIGHT_RADIUS
+        {
+            let win = &data[(idx - BANDLIMITED_LEFT_RADIUS) * STEREO_CHANNELS + safe_ch..];
+            let mut acc0 = 0.0f32;
+            let mut acc1 = 0.0f32;
+            for t in 0..BANDLIMITED_SINC_TAPS {
+                let w = tap_weight(row, t, rev);
+                if t & 1 == 0 {
+                    acc0 = win[t * STEREO_CHANNELS].fast_mul_add(w, acc0);
+                } else {
+                    acc1 = win[t * STEREO_CHANNELS].fast_mul_add(w, acc1);
+                }
+            }
+            return acc0 + acc1;
+        }
+
+        let max_frame = total_frames - 1;
+        let mut acc = 0.0f32;
         for t in 0..BANDLIMITED_SINC_TAPS {
             let w = tap_weight(row, t, rev);
-            if t & 1 == 0 {
-                acc0 = win[t * STEREO_CHANNELS].fast_mul_add(w, acc0);
-            } else {
-                acc1 = win[t * STEREO_CHANNELS].fast_mul_add(w, acc1);
+            let frame_idx = clamped_tap_frame(idx, t, BANDLIMITED_LEFT_RADIUS, max_frame);
+            if let Some(&s) = data.get(frame_idx * channels + safe_ch) {
+                acc = s.fast_mul_add(w, acc);
             }
         }
-        return acc0 + acc1;
+        acc
     }
-
-    let max_frame = total_frames - 1;
-    let mut acc = 0.0f32;
-    for t in 0..BANDLIMITED_SINC_TAPS {
-        let w = tap_weight(row, t, rev);
-        let frame_idx = clamped_tap_frame(idx, t, BANDLIMITED_LEFT_RADIUS, max_frame);
-        if let Some(&s) = data.get(frame_idx * channels + safe_ch) {
-            acc = s.fast_mul_add(w, acc);
-        }
-    }
-    acc
 }
 
 /// Pre-filtered octave MIP-map pyramid ($1\times, 2\times, 4\times, 8\times$ decimation levels)

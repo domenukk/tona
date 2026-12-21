@@ -546,7 +546,6 @@ impl AudioBufferPool {
     ) -> crate::graph::AudioBuffer {
         let capacity = frames * channels;
         let mut vec = self.get_vec_f32(capacity);
-        vec.clear();
         let target_len = if !self.allow_expansion && capacity > vec.capacity() {
             #[cfg(feature = "std")]
             let is_rt = crate::safety::is_in_real_time_context();
@@ -556,7 +555,12 @@ impl AudioBufferPool {
         } else {
             capacity
         };
-        vec.resize(target_len, 0.0);
+        if vec.len() == target_len {
+            vec.fill(0.0);
+        } else {
+            vec.clear();
+            vec.resize(target_len, 0.0);
+        }
         let mut buf = crate::graph::AudioBuffer::from_pooled(PooledBuffer::new(vec), channels);
         buf.make_silent();
         buf
@@ -576,7 +580,6 @@ impl AudioBufferPool {
     /// Gets an automation buffer with at least `frames` capacity.
     pub fn get_automation_buffer(&mut self, frames: usize) -> crate::graph::AutomationBuffer {
         let mut vec = self.get_vec_f32(frames);
-        vec.clear();
         let target_len = if !self.allow_expansion && frames > vec.capacity() {
             #[cfg(feature = "std")]
             let is_rt = crate::safety::is_in_real_time_context();
@@ -586,7 +589,12 @@ impl AudioBufferPool {
         } else {
             frames
         };
-        vec.resize(target_len, 0.0);
+        if vec.len() == target_len {
+            vec.fill(0.0);
+        } else {
+            vec.clear();
+            vec.resize(target_len, 0.0);
+        }
         crate::graph::AutomationBuffer::new(PooledBuffer::new(vec))
     }
 

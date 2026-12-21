@@ -153,19 +153,21 @@ pub struct DrumPadBank {
     /// Per-pad deterministic `analog_drift` hit counters.
     pub pad_drift_counters: [u32; DRUM_PAD_COUNT],
     /// Per-active-voice sampled `analog_drift` factors synchronized with `DrumMachineNode::voices`.
-    pub voice_drifts: [DrumHitDriftFactors; super::MAX_DRUM_VOICE_SLOTS],
+    pub voice_drifts: alloc::vec::Vec<DrumHitDriftFactors>,
     /// Per-active-voice normalized trigger velocities (`[0.0, 1.0]`) synchronized with `DrumMachineNode::voices`.
-    pub voice_vel_norms: [f32; super::MAX_DRUM_VOICE_SLOTS],
+    pub voice_vel_norms: alloc::vec::Vec<f32>,
     /// Per-active-voice 3-pole post-drive anti-click filter states for driven kick/tom pads.
-    pub voice_comp_lp: [[f32; 3]; super::MAX_DRUM_VOICE_SLOTS],
+    pub voice_comp_lp: alloc::vec::Vec<[f32; 3]>,
     /// Per-active-voice smoothed compression/drive amount (`[0.0, 1.0]`) synchronized with `DrumMachineNode::voices`.
-    pub voice_comp_smooth: [f32; super::MAX_DRUM_VOICE_SLOTS],
+    pub voice_comp_smooth: alloc::vec::Vec<f32>,
     /// Per-active-sample sampled `analog_drift` factors synchronized with `DrumMachineNode::active_samples`.
-    pub sample_drifts: [DrumHitDriftFactors; super::MAX_DRUM_SAMPLE_SLOTS],
+    pub sample_drifts: alloc::vec::Vec<DrumHitDriftFactors>,
 }
 
-impl Default for DrumPadBank {
-    fn default() -> Self {
+impl DrumPadBank {
+    /// Allocate a default pad bank with runtime-configured voice and sample slot capacities.
+    #[must_use]
+    pub fn with_slot_capacities(voice_slots: usize, sample_slots: usize) -> Self {
         let mut bank = Self {
             pad_gains: [DEFAULT_PAD_GAIN; DRUM_PAD_COUNT],
             pad_pans: [DEFAULT_PAD_PAN; DRUM_PAD_COUNT],
@@ -182,11 +184,11 @@ impl Default for DrumPadBank {
             pad_slice_lens: [DEFAULT_SLICE_LEN; DRUM_PAD_COUNT],
             pad_rng_states: super::initial_pad_rng_states(),
             pad_drift_counters: [0; DRUM_PAD_COUNT],
-            voice_drifts: [DrumHitDriftFactors::UNITY; super::MAX_DRUM_VOICE_SLOTS],
-            voice_vel_norms: [NOMINAL_VEL_NORM; super::MAX_DRUM_VOICE_SLOTS],
-            voice_comp_lp: [[0.0; 3]; super::MAX_DRUM_VOICE_SLOTS],
-            voice_comp_smooth: [0.0; super::MAX_DRUM_VOICE_SLOTS],
-            sample_drifts: [DrumHitDriftFactors::UNITY; super::MAX_DRUM_SAMPLE_SLOTS],
+            voice_drifts: alloc::vec![DrumHitDriftFactors::UNITY; voice_slots],
+            voice_vel_norms: alloc::vec![NOMINAL_VEL_NORM; voice_slots],
+            voice_comp_lp: alloc::vec![[0.0; 3]; voice_slots],
+            voice_comp_smooth: alloc::vec![0.0; voice_slots],
+            sample_drifts: alloc::vec![DrumHitDriftFactors::UNITY; sample_slots],
         };
         for (idx, pad) in DEFAULT_PADS.iter().enumerate().take(DRUM_PAD_COUNT) {
             bank.pad_models[idx] = f32::from(pad.model as u8);
@@ -197,6 +199,12 @@ impl Default for DrumPadBank {
         bank.pad_snaps[PAD_IDX_SNARE] = DEFAULT_SNARE_SNAP;
         bank.pad_tones[PAD_IDX_TAMBOURINE] = DEFAULT_TAMBOURINE_TONE;
         bank
+    }
+}
+
+impl Default for DrumPadBank {
+    fn default() -> Self {
+        Self::with_slot_capacities(super::MAX_DRUM_VOICE_SLOTS, super::MAX_DRUM_SAMPLE_SLOTS)
     }
 }
 

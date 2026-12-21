@@ -172,6 +172,7 @@ pub(super) struct DrumMixRouteCtx<'a, 'p> {
 }
 
 pub(super) struct PadCvBuffers {
+    pub has_any: bool,
     pub gain: [Option<AudioBuffer>; DRUM_PAD_COUNT],
     pub pan: [Option<AudioBuffer>; DRUM_PAD_COUNT],
     pub pitch: [Option<AudioBuffer>; DRUM_PAD_COUNT],
@@ -210,6 +211,7 @@ impl PadCvBuffers {
     #[must_use]
     pub(super) fn empty() -> Self {
         Self {
+            has_any: false,
             gain: core::array::from_fn(|_| None),
             pan: core::array::from_fn(|_| None),
             pitch: core::array::from_fn(|_| None),
@@ -235,7 +237,7 @@ impl PadCvBuffers {
             pool: &mut AudioBufferPool,
             group_idx: usize,
             pad_idx: usize,
-        ) {
+        ) -> bool {
             let slot = DrumMachineNode::STATIC_INPUT_COUNT + group_idx * DRUM_PAD_COUNT + pad_idx;
             let next = match inputs.take(slot) {
                 Some(crate::graph::DataValue::Audio(buf)) => Some(buf),
@@ -245,18 +247,26 @@ impl PadCvBuffers {
                 }
                 None => None,
             };
+            let present = next.is_some();
             if let Some(old) = core::mem::replace(dst, next) {
                 pool.return_audio_buffer(old);
             }
+            present
         }
 
-        for i in 0..DRUM_PAD_COUNT {
-            replace_cv_slot(&mut self.gain[i], inputs, pool, CV_GROUP_GAIN, i);
-            replace_cv_slot(&mut self.pan[i], inputs, pool, CV_GROUP_PAN, i);
-            replace_cv_slot(&mut self.pitch[i], inputs, pool, CV_GROUP_PITCH, i);
-            replace_cv_slot(&mut self.decay[i], inputs, pool, CV_GROUP_DECAY, i);
-            replace_cv_slot(&mut self.tone[i], inputs, pool, CV_GROUP_TONE, i);
+        if inputs.len() <= DrumMachineNode::STATIC_INPUT_COUNT && !self.has_any {
+            return;
         }
+
+        let mut any = false;
+        for i in 0..DRUM_PAD_COUNT {
+            any |= replace_cv_slot(&mut self.gain[i], inputs, pool, CV_GROUP_GAIN, i);
+            any |= replace_cv_slot(&mut self.pan[i], inputs, pool, CV_GROUP_PAN, i);
+            any |= replace_cv_slot(&mut self.pitch[i], inputs, pool, CV_GROUP_PITCH, i);
+            any |= replace_cv_slot(&mut self.decay[i], inputs, pool, CV_GROUP_DECAY, i);
+            any |= replace_cv_slot(&mut self.tone[i], inputs, pool, CV_GROUP_TONE, i);
+        }
+        self.has_any = any;
     }
 
     #[inline]
@@ -479,18 +489,24 @@ impl DrumMachineNode {
                 if let Err(e) = master_buf.mix_from(&p_buf, mix_g) {
                     crate::logging::error!("DrumMachine mix_from failed: {e:?}");
                 }
-                output_batch.set(
-                    Self::OUTPUT_PAD + i,
-                    crate::graph::DataValue::Audio(p_buf),
-                    pool,
-                );
+                if matches!(self.output_mode, super::DrumOutputMode::MixOnly) {
+                    p_buf.recycle(pool);
+                } else {
+                    output_batch.set(
+                        Self::OUTPUT_PAD + i,
+                        crate::graph::DataValue::Audio(p_buf),
+                        pool,
+                    );
+                }
             } else {
                 if let Some(slot) = clap_diffuser_slot(i)
                     && self.voices.is_empty()
                 {
                     clap_diffusers[slot].reset();
                 }
-                output_batch.set(Self::OUTPUT_PAD + i, crate::graph::DataValue::None, pool);
+                if !matches!(self.output_mode, super::DrumOutputMode::MixOnly) {
+                    output_batch.set(Self::OUTPUT_PAD + i, crate::graph::DataValue::None, pool);
+                }
             }
         }
         if per_frame_post {

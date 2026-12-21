@@ -1122,3 +1122,63 @@ fn test_r17_f04_drum_machine_state_gain_pan_spread_and_nan_sanitization() {
         assert!(dm.pad_tones[i].is_finite() && dm.pad_models[i].is_finite());
     }
 }
+
+#[test]
+fn with_config_caps_polyphony_and_mix_only_outputs() {
+    use crate::graph::node::GraphNode;
+
+    let _guard = crate::buffer_pool::TEST_MUTEX.lock();
+    crate::buffer_pool::set_allow_pool_expansion(true);
+    let mut pool = AudioBufferPool::new();
+    let ctx = ProcessContext::new(44_100.0, 2, 0);
+
+    let mut dm = DrumMachineNode::with_config(DrumMachineConfig {
+        max_synth_voices: 2,
+        max_active_samples: 4,
+        output_mode: DrumOutputMode::MixOnly,
+    });
+    dm.activate_impl(44_100.0, 128);
+    assert_eq!(dm.voices.capacity(), 4);
+    assert_eq!(dm.active_samples.capacity(), 8);
+    assert_eq!(dm.pad_bank.voice_drifts.len(), 4);
+    assert_eq!(dm.pad_bank.sample_drifts.len(), 8);
+
+    for note in [
+        NOTE_KICK,
+        NOTE_SNARE,
+        NOTE_CLOSED_HAT_1,
+        NOTE_OPEN_HAT,
+        NOTE_CLAP,
+    ] {
+        dm.trigger_note(note, 0.9, 0);
+    }
+    let non_releasing = dm
+        .voices
+        .iter()
+        .filter(|(v, ..)| v.amp_env().state != crate::dsp::envelope::EnvelopeState::Release)
+        .count();
+    assert!(
+        non_releasing <= 2,
+        "expected <= 2 non-releasing synth voices, got {non_releasing}"
+    );
+    assert!(
+        dm.voices.len() <= 4,
+        "expected <= 4 total voice slots, got {}",
+        dm.voices.len()
+    );
+
+    let mut out_batch = dm.process_buffer(pool.get_data_batch(1), 128, &mut pool, &ctx);
+    assert_eq!(
+        out_batch.len(),
+        1,
+        "DrumOutputMode::MixOnly must emit only output 0"
+    );
+    let audio = out_batch
+        .take_audio(0, &mut pool)
+        .expect("stereo mix output");
+    let peak = audio.as_raw().iter().fold(0.0_f32, |m, &s| m.max(s.abs()));
+    assert!(peak > 1e-4, "expected non-silent drum mix, got peak {peak}");
+    audio.recycle(&mut pool);
+    pool.return_data_batch(out_batch);
+    crate::buffer_pool::set_allow_pool_expansion(false);
+}

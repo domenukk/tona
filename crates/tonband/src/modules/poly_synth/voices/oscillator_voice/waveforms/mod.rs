@@ -210,7 +210,8 @@ impl OscillatorVoice {
         v - (PULSE_DC_SCALE * duty - 1.0)
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn pad_scalar(
         (cont_phase, phase): (f32, f32),
         timbre: f32,
@@ -254,7 +255,8 @@ impl OscillatorVoice {
         crate::fast_math::fast_tanh(raw * 1.08) * 0.90
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn guitar_scalar(
         (cont_phase, phase): (f32, f32),
         timbre: f32,
@@ -334,7 +336,8 @@ impl OscillatorVoice {
         (crate::fast_math::fast_tanh(raw * 1.18 + 0.05) - 0.05) * 0.90
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn rhodes_scalar(
         (cont_phase, phase): (f32, f32),
         timbre: f32,
@@ -410,7 +413,8 @@ impl OscillatorVoice {
         (crate::fast_math::fast_tanh(raw * 1.18 + 0.06) - 0.06) * 0.90
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn vibes_scalar(
         (cont_phase, phase): (f32, f32),
         timbre: f32,
@@ -465,7 +469,8 @@ impl OscillatorVoice {
         crate::fast_math::fast_tanh(raw * 1.16) * 0.88
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn horns_scalar(
         (cont_phase, phase): (f32, f32),
         timbre: f32,
@@ -530,7 +535,8 @@ impl OscillatorVoice {
         (crate::fast_math::fast_tanh(raw * 1.16 + 0.04) - 0.04) * 0.88
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn accordion_scalar(
         (cont_phase, phase): (f32, f32),
         timbre: f32,
@@ -591,7 +597,8 @@ impl OscillatorVoice {
         (crate::fast_math::fast_tanh(raw * 1.16 + 0.04) - 0.04) * 0.88
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn strings_scalar(
         (cont_phase, phase): (f32, f32),
         timbre: f32,
@@ -623,7 +630,8 @@ impl OscillatorVoice {
         crate::fast_math::fast_tanh(raw * 1.12) * 0.625
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn pluck_scalar(
         (cont_phase, phase): (f32, f32),
         timbre: f32,
@@ -686,7 +694,8 @@ impl OscillatorVoice {
         )
     }
 
-    #[inline]
+    #[cfg_attr(feature = "mcu-lite", inline(never))]
+    #[cfg_attr(not(feature = "mcu-lite"), inline)]
     fn sfx_scalar(
         patch: PolySynthPatch,
         (cont_phase, phase): (f32, f32),

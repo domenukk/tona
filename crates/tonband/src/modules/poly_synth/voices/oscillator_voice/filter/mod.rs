@@ -92,18 +92,23 @@ const DIODE_GEO_DRIVE_NORM: f32 = 0.55;
 /// 16 kHz on saw and sine notes from F#5 to C#7 at 48 kHz. Below it the 1× and 2× renders measure
 /// the same, so the 1× path saves 45–80 % of the voice cost and keeps the flat 1× top end.
 /// The SVF and diode waveshapers fold earliest; the Korg-35 and transistor ladder stay clean longer.
+#[cfg(any(not(feature = "mcu-lite"), test))]
 pub const SVF_OVERSAMPLE_DRIVE_MIN: f32 = 1.20;
 /// See [`SVF_OVERSAMPLE_DRIVE_MIN`].
+#[cfg(any(not(feature = "mcu-lite"), test))]
 pub const DIODE_OVERSAMPLE_DRIVE_MIN: f32 = 1.20;
 /// See [`SVF_OVERSAMPLE_DRIVE_MIN`].
+#[cfg(any(not(feature = "mcu-lite"), test))]
 pub const KORG35_OVERSAMPLE_DRIVE_MIN: f32 = 1.40;
 /// See [`SVF_OVERSAMPLE_DRIVE_MIN`].
+#[cfg(any(not(feature = "mcu-lite"), test))]
 pub const LADDER_OVERSAMPLE_DRIVE_MIN: f32 = 1.55;
 
 /// Hysteresis margin applied when releasing a voice from 2× half-band oversampling back to 1×.
 ///
 /// Prevents rapid toggling when automated `drive` / `resonance` or MPE timbre hovers near
 /// [`oversample_drive_min`].
+#[cfg(any(not(feature = "mcu-lite"), test))]
 pub const OVERSAMPLE_HYSTERESIS: f32 = 0.10;
 
 /// Active per-voice filter oversampling state for hysteresis and click-free gate transitions.
@@ -120,6 +125,22 @@ pub enum OversampleGateState {
 
 /// Returns whether a voice currently in `current` should step at `2×` rate on the next sub-block,
 /// applying [`OVERSAMPLE_HYSTERESIS`] when dropping back down to `1×`.
+#[cfg(feature = "mcu-lite")]
+#[inline]
+#[must_use]
+pub const fn next_oversample_rate(
+    _current: OversampleGateState,
+    _filter_type: PolySynthFilterType,
+    _waveform: PolySynthPatch,
+    _current_timbre: f32,
+    _resonance: f32,
+) -> bool {
+    false
+}
+
+/// Returns whether a voice currently in `current` should step at `2×` rate on the next sub-block,
+/// applying [`OVERSAMPLE_HYSTERESIS`] when dropping back down to `1×`.
+#[cfg(not(feature = "mcu-lite"))]
 #[inline]
 #[must_use]
 pub const fn next_oversample_rate(
@@ -138,6 +159,7 @@ pub const fn next_oversample_rate(
 }
 
 /// Returns the effective-drive threshold above which `filter_type` engages 2× oversampling.
+#[cfg(any(not(feature = "mcu-lite"), test))]
 #[inline]
 #[must_use]
 pub const fn oversample_drive_min(filter_type: PolySynthFilterType) -> f32 {
@@ -273,6 +295,7 @@ pub(super) const LADDER_GEO_DRIVE_NORM: f32 = 0.55;
 pub(super) const MAX_LADDER_NYQUIST_RATIO: f32 = 0.42;
 pub(super) const SVF_GEO_DRIVE_BOOST: f32 = 1.2;
 const SVF_GEO_DRIVE_MAKEUP_DAMP: f32 = 0.35;
+#[cfg(any(not(feature = "mcu-lite"), test))]
 const LADDER_RES_FEEDBACK_DRIVE_WEIGHT: f32 = 0.90;
 
 /// Maps normalized `current_timbre` (`PolySynth` `drive:` on `#saw`/`#triangle`/`#sine`)
@@ -294,6 +317,7 @@ pub const fn geometric_drive(waveform: PolySynthPatch, current_timbre: f32) -> f
 }
 
 /// Computes the effective nonlinear loop/waveshaper drive compared against [`oversample_drive_min`].
+#[cfg(any(not(feature = "mcu-lite"), test))]
 #[inline]
 #[must_use]
 pub const fn effective_nonlinear_filter_drive(
