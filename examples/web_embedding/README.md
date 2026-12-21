@@ -2,7 +2,7 @@
 
 Self-contained browser examples showing how to embed the `tonband` modular synthesizer and the `tonalang` live runtime inside an `AudioWorkletProcessor` using [`crates/tonband-wasm`](../../crates/tonband-wasm/README.md) (`tonband` and `tonband/worklet` on npm).
 
-See [`docs/web_embedding.md`](../../docs/web_embedding.md) for the full architecture guide and [`pkg/README.md`](./pkg/README.md) for npm installation and bundler configuration.
+See [`docs/web_embedding.md`](../../docs/web_embedding.md) for the full architecture guide and [`crates/tonband-wasm/README.md`](../../crates/tonband-wasm/README.md) (packaged into `pkg/README.md` by `npm run build:wasm:embed`) for npm installation and bundler configuration.
 
 ## Examples
 
