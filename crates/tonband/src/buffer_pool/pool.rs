@@ -730,7 +730,7 @@ impl AudioBufferPool {
         }
 
         if self.allow_expansion {
-            return Vec::with_capacity(capacity.max(MAX_FRAMES * MAX_CHANNELS));
+            return Vec::with_capacity(capacity.max(self.profile.audio_cap()));
         }
         self.record_exhaustion();
         // Prefer a pre-allocated emergency scratch buffer to avoid heap
@@ -768,7 +768,7 @@ impl AudioBufferPool {
         vec.clear();
         if self.emergency_scratch.len() < self.emergency_scratch.capacity()
             && self.emergency_scratch.len() < EMERGENCY_SCRATCH_COUNT
-            && vec.capacity() >= MAX_FRAMES * MAX_CHANNELS
+            && vec.capacity() >= self.profile.audio_cap()
         {
             self.emergency_scratch.push(vec);
             return;
@@ -804,10 +804,10 @@ impl AudioBufferPool {
 
         // Pool overflow — dynamic expansion mid-callback is restricted.
         if self.allow_expansion {
-            return PooledBuffer::new(Vec::with_capacity(capacity.max(MIDI_SCRATCH_CAPACITY)));
+            return PooledBuffer::new(Vec::with_capacity(capacity.max(self.profile.midi_cap())));
         }
         self.record_exhaustion();
-        if capacity <= MIDI_SCRATCH_CAPACITY
+        if capacity <= self.profile.midi_cap()
             && let Some(mut scratch) = self.emergency_midi_scratch.pop()
         {
             if scratch.capacity() >= capacity {
@@ -847,7 +847,7 @@ impl AudioBufferPool {
         vec.clear();
         if self.emergency_midi_scratch.len() < self.emergency_midi_scratch.capacity()
             && self.emergency_midi_scratch.len() < EMERGENCY_SCRATCH_COUNT
-            && vec.capacity() >= MIDI_SCRATCH_CAPACITY
+            && vec.capacity() >= self.profile.midi_cap()
         {
             self.emergency_midi_scratch.push(vec);
             return;
@@ -909,10 +909,10 @@ impl AudioBufferPool {
 
         // Pool overflow — dynamic expansion mid-callback is restricted.
         if self.allow_expansion {
-            return Vec::with_capacity(capacity.max(DATA_VALUE_SCRATCH_CAPACITY));
+            return Vec::with_capacity(capacity.max(self.profile.data_cap()));
         }
         self.record_exhaustion();
-        if capacity <= DATA_VALUE_SCRATCH_CAPACITY
+        if capacity <= self.profile.data_cap()
             && let Some(mut scratch) = self.emergency_data_value_scratch.pop()
         {
             if scratch.capacity() >= capacity {
@@ -955,7 +955,7 @@ impl AudioBufferPool {
         }
         if self.emergency_data_value_scratch.len() < self.emergency_data_value_scratch.capacity()
             && self.emergency_data_value_scratch.len() < EMERGENCY_SCRATCH_COUNT
-            && vec.capacity() >= DATA_VALUE_SCRATCH_CAPACITY
+            && vec.capacity() >= self.profile.data_cap()
         {
             self.emergency_data_value_scratch.push(vec);
             return;
