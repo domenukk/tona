@@ -187,11 +187,13 @@ jobs:
           workspaces: tona
           cache-on-failure: true
 
-      - name: Run tests (tonarack, tonarack-vut, e2e_tests)
+      - name: Run tests (tonarack, tonarack-vut, e2e_tests, vst3_clap_hosting)
         run: |
           df -h /
           cargo test -j 4 -p tonarack -p tonarack-vut -p e2e_tests -- --test-threads=2
-          cargo clean -p tonarack -p tonarack-vut -p e2e_tests
+          cargo build -j 4 -p tonarack --lib
+          cargo test -j 4 -p tonalang --test vst3_clap_hosting_test -- --test-threads=2
+          cargo clean -p tonarack -p tonarack-vut -p e2e_tests -p tonalang
           df -h /
 
   test-tonalang:
@@ -224,12 +226,6 @@ jobs:
             pkg-config \
             libasound2-dev \
             libudev-dev \
-            libxkbcommon-dev \
-            libwayland-dev \
-            libx11-dev \
-            libxcursor-dev \
-            libxi-dev \
-            libxrandr-dev \
             libvulkan1 \
             libvulkan-dev \
             mesa-vulkan-drivers \
@@ -251,10 +247,9 @@ jobs:
 
       - name: Run tests (tonalang)
         run: |
-          cargo build -j 4 -p tonarack --lib
           cargo test -j 4 -p tonalang --lib --bins -- --test-threads=2
-          python3 scripts/run_tonalang_tests_batched.py --package tonalang --batch-size 25 --jobs 4 --test-threads 2
-          cargo clean -p tonalang -p tonarack
+          python3 scripts/run_tonalang_tests_batched.py --package tonalang --batch-size 25 --jobs 4 --test-threads 2 --exclude vst3_clap_hosting_test
+          cargo clean -p tonalang
           df -h /
 
   test-tonband-and-aot:
@@ -743,7 +738,7 @@ jobs:
     env:
       TONA_VIDEO_BACKEND: wgpu
       WGPU_BACKEND: dx12
-      WGPU_DEBUG: "1"
+      WGPU_DX12_COMPILER: dxc
     defaults:
       run:
         shell: bash
@@ -754,6 +749,24 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: tona
+
+      - name: Add Windows SDK DXC (dxcompiler.dll) to PATH
+        run: |
+          dxc_dir=""
+          for candidate in $(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64 2>/dev/null | sort -V -r); do
+            if [ -f "$candidate/dxcompiler.dll" ] && [ -f "$candidate/dxil.dll" ]; then
+              dxc_dir="$candidate"
+              break
+            fi
+          done
+          if [ -z "$dxc_dir" ]; then
+            echo "ERROR: could not find Windows Kits dxcompiler.dll + dxil.dll"
+            ls -la "/c/Program Files (x86)/Windows Kits/10/bin/" || true
+            exit 1
+          fi
+          win_dxc_dir=$(cygpath -w "$dxc_dir")
+          echo "Using Windows SDK DXC from: $win_dxc_dir"
+          echo "$win_dxc_dir" >> "$GITHUB_PATH"
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -781,14 +794,7 @@ jobs:
         run: |
           cargo test -j 4 -p tona-studio-native --lib --test native_push_test --test m37_1b_persistence_error_and_ui_session_test -- --test-threads=2
           cargo test -j 4 -p tona-studio-native --test m37_2_whole_repo_artifact_freshness_test guards_reject_synthetic_custom_section_byte_drift_and_stale_mtime -- --test-threads=2
-          if ! cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture; then
-            echo "=== DX12+WGPU_DEBUG=1 failed; probing alternate wgpu configurations ==="
-            for cfg in "WGPU_BACKEND=dx12 WGPU_DEBUG=0 WGPU_DX12_COMPILER=dxc" "WGPU_BACKEND=gl WGPU_DEBUG=0" "WGPU_BACKEND=vulkan WGPU_DEBUG=0"; do
-              echo "--- Probe: $cfg ---"
-              env $cfg cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture && echo "PROBE_OK: $cfg" || echo "PROBE_FAIL ($?): $cfg"
-            done
-            exit 1
-          fi
+          TONA_VIDEO_TRACE_STAGES=1 cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture
           cargo clean -p tona-studio-native -p tonalang
           mkdir -p target/debug
           cp target/ffi_dlls/*.dll target/debug/

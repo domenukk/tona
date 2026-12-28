@@ -83,9 +83,10 @@ def run_batches(
     batch_size: int,
     jobs: int,
     test_threads: int,
+    exclude: set[str],
     dry_run: bool,
 ) -> int:
-    tests = discover_integration_tests(package)
+    tests = [t for t in discover_integration_tests(package) if t not in exclude]
     if not tests:
         print(f"No integration test targets found for package {package!r}")
         return 0
@@ -137,6 +138,12 @@ def main() -> int:
         "--test-threads", type=int, default=2, help="libtest --test-threads"
     )
     parser.add_argument(
+        "--exclude",
+        action="append",
+        default=[],
+        help="Integration test target name to skip (repeatable)",
+    )
+    parser.add_argument(
         "--dry-run", action="store_true", help="Print commands without running"
     )
     args = parser.parse_args()
@@ -147,6 +154,7 @@ def main() -> int:
         batch_size=args.batch_size,
         jobs=args.jobs,
         test_threads=args.test_threads,
+        exclude=set(args.exclude),
         dry_run=args.dry_run,
     )
 

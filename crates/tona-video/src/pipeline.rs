@@ -40,6 +40,7 @@ pub const DEFAULT_WORKGROUP_SIZE_Y: u32 = 16;
 const LVP_ICD_PATH_DEBIAN: &str = "/usr/share/vulkan/icd.d/lvp_icd.x86_64-linux-gnu.json";
 const LVP_ICD_PATH_GENERIC: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 const ENV_VIDEO_BACKEND: &str = "TONA_VIDEO_BACKEND";
+const ENV_VIDEO_TRACE_STAGES: &str = "TONA_VIDEO_TRACE_STAGES";
 const BACKEND_NAME_WGPU: &str = "wgpu";
 const BACKEND_NAME_VULKAN: &str = "vulkan";
 const USER_SCENE_HOOKS_FRAGMENT_NAME: &str = "user_scene_hooks";
@@ -302,6 +303,12 @@ where
     #[cfg(not(target_os = "windows"))]
     {
         f()
+    }
+}
+
+fn trace_video_stage(msg: &str) {
+    if std::env::var_os(ENV_VIDEO_TRACE_STAGES).is_some() {
+        eprintln!("[tona-video] {msg}");
     }
 }
 
@@ -669,8 +676,13 @@ impl GpuVideoRenderer {
         ];
         let compiled: Vec<Arc<dyn ComputeKernel>> = specs
             .iter()
-            .map(|spec| device.compile(spec))
-            .collect::<Result<Vec<_>, _>>()?;
+            .map(|spec| {
+                trace_video_stage(&format!("compile({}) start", spec.id.as_str()));
+                let kernel = device.compile(spec)?;
+                trace_video_stage(&format!("compile({}) ok", spec.id.as_str()));
+                Ok(kernel)
+            })
+            .collect::<Result<Vec<_>, DeviceError>>()?;
         for kernel in &compiled {
             Self::verify_uniform_binding_layout(kernel.as_ref())?;
         }
@@ -1100,10 +1112,12 @@ impl GpuVideoRenderer {
         uniforms: &VisualFrameUniforms,
         out: &mut RenderedVideoFrame,
     ) -> Result<(), VideoError> {
+        trace_video_stage("render_frame_rgba_into: dispatch_passes");
         let slot = self.dispatch_passes(uniforms)?;
         out.frame_index = u64::from(uniforms.frame_index);
         out.width = self.config.width;
         out.height = self.config.height;
+        trace_video_stage("render_frame_rgba_into: readback_rgba_slot");
         self.readback_rgba_slot(slot, out)
     }
 
