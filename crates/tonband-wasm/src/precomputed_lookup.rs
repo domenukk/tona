@@ -286,9 +286,7 @@ fn find_inline_chain_tail<'a>(
                     !n.params.contains_key(BUS_MEMBERS_PARAM)
                         && incoming_audio_counts
                             .get(c.target_id.as_str())
-                            .copied()
-                            .unwrap_or(0)
-                            <= 1
+                            .is_none_or(|&cnt| cnt <= 1)
                 })
         });
         if let Some(edge) = next_edge {
