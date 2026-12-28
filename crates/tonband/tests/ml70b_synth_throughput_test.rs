@@ -189,7 +189,7 @@ fn build_batch(
     pool: &mut AudioBufferPool,
 ) -> DataBatch {
     let def = node.definition();
-    let mut batch = DataBatch::default();
+    let mut batch = pool.get_data_batch(def.inputs.len());
     let mut audio_port_cursor = 0_usize;
     for port in &def.inputs {
         if let Some(&(_, v)) = overrides.iter().find(|&&(name, _)| name == port.name) {

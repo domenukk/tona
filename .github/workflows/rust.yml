@@ -197,12 +197,6 @@ jobs:
           python3 scripts/find_unused_vars.py crates/tonarack/src
           python3 scripts/find_unsafe.py crates --ignore-safe
 
-      - name: Run Python QA and audio analysis tests
-        if: matrix.shard == 'checks'
-        env:
-          PYTHONPATH: scripts
-        run: python3 -B -m pytest scripts/
-
       - name: Install QEMU and ARM cross-compilers
         if: matrix.shard == 'workspace-and-aot'
         run: |
@@ -435,6 +429,14 @@ jobs:
       - name: Run Playwright web embedding E2E suite
         run: npx playwright test e2e/web_embedding_examples.spec.ts --workers=1
 
+      - name: Install Python QA dependencies and run pytest scripts/
+        env:
+          PYTHONPATH: scripts
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y python3-pytest python3-yaml python3-numpy python3-scipy ffmpeg
+          python3 -B -m pytest scripts/
+
   flutter-daw:
     runs-on: ubuntu-latest
     timeout-minutes: 120
@@ -600,12 +602,6 @@ jobs:
           cp target/release/tonalang.dll target/ffi_dlls/tonalang.dll
           cp target/release/tona_studio_native.dll target/ffi_dlls/tona_studio_native.dll
           cp target/ffi_dlls/*.dll target/debug/
-          df -h .
-
-      - name: Run release licenses and readmes test on Windows
-        if: matrix.os == 'windows-latest'
-        run: |
-          cargo test --release -j 4 -p tonalang --features server,mp3 --test release_licenses_and_readmes_test -- --test-threads=2
           rm -rf target/release
           df -h .
 
@@ -614,6 +610,11 @@ jobs:
         run: |
           cargo test -j 4 -p tonband -p tona-studio-protocol -p tona-studio-core -p tona-project-store -p vut-core -p vut -p vut-audio --lib -- --test-threads=2
           cargo clean -p vut -p vut-audio
+
+      - name: Run release licenses and readmes test on Windows
+        if: matrix.os == 'windows-latest'
+        run: |
+          cargo test -j 4 -p tonalang --test release_licenses_and_readmes_test -- --test-threads=2
 
       - name: Run tona-studio-native and m37_2 synthetic guards on Windows
         if: matrix.os == 'windows-latest'
