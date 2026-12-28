@@ -27,6 +27,10 @@ mod tests {
 
     use super::{global::*, *};
 
+    fn bucket_len<T>(slot: &OnceBucket<T>) -> usize {
+        bucket_get(slot).map_or(0, crossbeam_queue::ArrayQueue::len)
+    }
+
     #[test]
     fn test_shm_ring_buffer_error_handling() {
         #[cfg(feature = "std")]
@@ -63,7 +67,7 @@ mod tests {
         let idx = cap.ilog2() as usize;
 
         let global = global_pool();
-        let count_before = global.audio_buckets[idx].len();
+        let count_before = bucket_len(&global.audio_buckets[idx]);
 
         // Create a buffer and let it drop — Drop should return it to the
         // global pool rather than counting it as leaked.
@@ -71,7 +75,7 @@ mod tests {
             let _buf = PooledBuffer::<f32>::new(vec![0.0_f32; cap]);
         }
 
-        let count_after = global.audio_buckets[idx].len();
+        let count_after = bucket_len(&global.audio_buckets[idx]);
         assert!(
             count_after > count_before,
             "Buffer should be returned to global pool on drop, not leaked \
@@ -91,7 +95,7 @@ mod tests {
         let global = global_pool();
 
         // Get initial count in global pool for this capacity
-        let initial_count = global.audio_buckets[idx].len();
+        let initial_count = bucket_len(&global.audio_buckets[idx]);
 
         // Create a buffer and let it drop
         {
@@ -99,7 +103,7 @@ mod tests {
         }
 
         // Check if it was returned to global pool
-        let final_count = global.audio_buckets[idx].len();
+        let final_count = bucket_len(&global.audio_buckets[idx]);
         assert!(
             final_count > initial_count,
             "Buffer should be returned to global pool on drop"
@@ -152,8 +156,10 @@ mod tests {
         // One more allocation with pool truly empty.
         // Drain global buckets directly to avoid resetting the counter.
         let global = global_pool();
-        for bucket in &global.audio_buckets {
-            while bucket.pop().is_some() {}
+        for slot in &global.audio_buckets {
+            if let Some(bucket) = bucket_get(slot) {
+                while bucket.pop().is_some() {}
+            }
         }
 
         let _extra = pool.get_audio_buffer(scratch_fit, 1);
@@ -298,7 +304,14 @@ mod tests {
         let idx = 128_usize.ilog2() as usize;
 
         let mut leaks = 0usize;
-        return_to_local_or_global(&mut local, &global.audio_buckets, buf, &mut leaks);
+        return_to_local_or_global(
+            &mut local,
+            &global.audio_buckets,
+            buf,
+            LOCAL_POOL_LIMIT,
+            true,
+            &mut leaks,
+        );
 
         assert_eq!(leaks, 0);
         assert_eq!(local[idx].len(), 1, "buffer should land in local bucket");
@@ -321,11 +334,20 @@ mod tests {
         }
 
         // Ensure room in global bucket when running under small `embedded-dsp` GLOBAL_POOL_LIMIT.
-        drop(global.audio_buckets[idx].pop());
-        let global_before = global.audio_buckets[idx].len();
+        if let Some(q) = bucket_get(&global.audio_buckets[idx]) {
+            drop(q.pop());
+        }
+        let global_before = bucket_len(&global.audio_buckets[idx]);
         let buf = Vec::<f32>::with_capacity(128);
         let mut leaks = 0usize;
-        return_to_local_or_global(&mut local, &global.audio_buckets, buf, &mut leaks);
+        return_to_local_or_global(
+            &mut local,
+            &global.audio_buckets,
+            buf,
+            LOCAL_POOL_LIMIT,
+            true,
+            &mut leaks,
+        );
 
         assert_eq!(leaks, 0);
         assert_eq!(
@@ -334,7 +356,7 @@ mod tests {
             "local bucket should stay at limit"
         );
         assert!(
-            global.audio_buckets[idx].len() > global_before,
+            bucket_len(&global.audio_buckets[idx]) > global_before,
             "buffer should overflow to global"
         );
     }
@@ -349,7 +371,14 @@ mod tests {
         // Zero-capacity vec should be silently dropped
         let buf = Vec::<f32>::new();
         let mut leaks = 0usize;
-        return_to_local_or_global(&mut local, &global.audio_buckets, buf, &mut leaks);
+        return_to_local_or_global(
+            &mut local,
+            &global.audio_buckets,
+            buf,
+            LOCAL_POOL_LIMIT,
+            true,
+            &mut leaks,
+        );
 
         assert_eq!(leaks, 0);
 
@@ -370,12 +399,13 @@ mod tests {
         local[idx].push(Vec::<f32>::with_capacity(64));
         local[idx].push(Vec::<f32>::with_capacity(64));
 
-        let global_before = global.audio_buckets[idx].len();
+        set_allow_pool_expansion(true);
+        let global_before = bucket_len(&global.audio_buckets[idx]);
         flush_buckets_to_global(&mut local, &global.audio_buckets);
 
         assert!(local[idx].is_empty(), "local buckets should be drained");
         assert!(
-            global.audio_buckets[idx].len() >= global_before + 2,
+            bucket_len(&global.audio_buckets[idx]) >= global_before + 2,
             "buffers should land in global queue"
         );
     }
@@ -519,7 +549,7 @@ mod tests {
         // Verify the global pool received buffers (other threads may
         // consume some, so just check non-empty).
         let global = global_pool();
-        let count_after: usize = global.audio_buckets.iter().map(|b| b.len()).sum();
+        let count_after: usize = global.audio_buckets.iter().map(bucket_len).sum();
         assert!(
             count_after > 0,
             "Global pool should contain buffers after flushing 100 pools \
@@ -618,11 +648,15 @@ mod tests {
 
         // Drain any concurrent global additions so the emergency scratch path is exercised.
         let global = global_pool();
-        for b in &global.midi_buckets {
-            while b.pop().is_some() {}
+        for slot in &global.midi_buckets {
+            if let Some(b) = bucket_get(slot) {
+                while b.pop().is_some() {}
+            }
         }
-        for b in &global.data_value_buckets {
-            while b.pop().is_some() {}
+        for slot in &global.data_value_buckets {
+            if let Some(b) = bucket_get(slot) {
+                while b.pop().is_some() {}
+            }
         }
 
         #[cfg(feature = "std")]
@@ -708,5 +742,63 @@ mod tests {
             0,
             "Unrelated pool exhaustions must never pollute steady-state per-pool exhaustion_count"
         );
+    }
+
+    #[test]
+    fn test_compact_pool_warm_lazy_buckets_lifo_and_in_flight_count() {
+        let _guard = TEST_MUTEX.lock();
+        clear_global_pool();
+        set_allow_pool_expansion(false);
+
+        let mut pool = AudioBufferPool::empty_compact();
+        assert!(pool.audio_buckets.iter().all(|b| b.capacity() == 0));
+        assert!(pool.midi_buckets.iter().all(|b| b.capacity() == 0));
+        assert!(pool.data_value_buckets.iter().all(|b| b.capacity() == 0));
+        assert_eq!(pool.emergency_scratch.capacity(), 0);
+        assert_eq!(pool.in_flight_count(), 0);
+
+        pool.warm_audio(4, 256);
+        pool.warm_data_batches(2, 6);
+        assert_eq!(pool.in_flight_count(), 0);
+        assert_eq!(pool.stats().audio_pool_free, 4);
+        assert_eq!(pool.stats().midi_pool_free, 0);
+        assert_eq!(pool.stats().data_batch_pool_free, 2);
+        let allocated_audio_buckets = pool
+            .audio_buckets
+            .iter()
+            .filter(|b| b.capacity() > 0)
+            .count();
+        assert_eq!(allocated_audio_buckets, 1);
+
+        let a = pool.get_audio_buffer(128, 2);
+        let b = pool.get_audio_buffer(128, 2);
+        let b_ptr = b.as_raw().as_ptr();
+        assert_eq!(pool.in_flight_count(), 2);
+        pool.return_audio_buffer(a);
+        pool.return_audio_buffer(b);
+        assert_eq!(pool.in_flight_count(), 0);
+        assert_eq!(pool.emergency_scratch.capacity(), 0);
+        let c = pool.get_audio_buffer(128, 2);
+        assert_eq!(c.as_raw().as_ptr(), b_ptr, "local bucket pop must be LIFO");
+        pool.return_audio_buffer(c);
+
+        // Returning an un-reserved bucket size with expansion disabled must not reserve locally.
+        let unreserved = Vec::<f32>::with_capacity(64);
+        let idx64 = 64_usize.ilog2() as usize;
+        let mut leaks = 0usize;
+        return_to_local_or_global(
+            &mut pool.audio_buckets,
+            &global_pool().audio_buckets,
+            unreserved,
+            LOCAL_POOL_LIMIT,
+            false,
+            &mut leaks,
+        );
+        assert_eq!(pool.audio_buckets[idx64].capacity(), 0);
+        assert_eq!(pool.exhaustion_count(), 0);
+
+        let prewarmed = AudioBufferPool::new();
+        assert_eq!(prewarmed.in_flight_count(), 0);
+        set_allow_pool_expansion(true);
     }
 }

@@ -6,8 +6,9 @@ use core::sync::atomic::Ordering;
 use super::{
     global::{
         ALLOW_POOL_EXPANSION, DEFAULT_MIDI_CAPACITY, EMERGENCY_SCRATCH_COUNT, LOCAL_BATCH_LIMIT,
-        LOCAL_MIDI_LIMIT, LOCAL_POOL_LIMIT, MAX_CHANNELS, MAX_FRAMES, NUM_BUCKETS,
-        POOL_EXHAUSTION_COUNT, flush_buckets_to_global, global_pool, interleave_planar,
+        LOCAL_MIDI_LIMIT, LOCAL_POOL_LIMIT, MAX_CHANNELS, MAX_FRAMES, NUM_BUCKETS, OnceBucket,
+        POOL_EXHAUSTION_COUNT, POOL_LEAK_COUNT, bucket_get, drop_or_forget_rt,
+        ensure_global_bucket, flush_buckets_to_global, global_pool, interleave_planar,
         return_to_local_or_global, try_pop_from_global_buckets, try_pop_from_local_buckets,
     },
     pooled_buffer::PooledBuffer,
@@ -260,31 +261,37 @@ impl Default for AudioBufferPool {
 
 impl AudioBufferPool {
     /// Creates an empty (un-prewarmed) buffer pool configured with `profile`.
+    ///
+    /// Bucket backing `Vec`s stay zero-capacity until warmed or populated off-RT,
+    /// avoiding eager heap allocations for unused power-of-two size classes.
     #[must_use]
-    fn empty_with_profile(profile: BufferPoolProfile) -> Self {
-        let local_audio = profile.local_audio_limit();
-        let local_midi = profile.local_midi_limit();
-        let local_data = profile.local_batch_limit();
+    fn empty_with_profile_inner(profile: BufferPoolProfile, alloc_emergency: bool) -> Self {
         let mut audio_buckets = Vec::with_capacity(NUM_BUCKETS);
         let mut midi_buckets = Vec::with_capacity(NUM_BUCKETS);
         let mut data_value_buckets = Vec::with_capacity(NUM_BUCKETS);
         for _ in 0..NUM_BUCKETS {
-            audio_buckets.push(Vec::with_capacity(local_audio));
-            midi_buckets.push(Vec::with_capacity(local_midi));
-            data_value_buckets.push(Vec::with_capacity(local_data));
+            audio_buckets.push(Vec::new());
+            midi_buckets.push(Vec::new());
+            data_value_buckets.push(Vec::new());
         }
-        let cap = profile.audio_cap();
-        let midi_cap = profile.midi_cap();
-        let data_cap = profile.data_cap();
-        let emergency_count = profile.emergency_scratch_count();
-        let mut emergency_scratch = Vec::with_capacity(emergency_count);
-        let mut emergency_midi_scratch = Vec::with_capacity(emergency_count);
-        let mut emergency_data_value_scratch = Vec::with_capacity(emergency_count);
-        for _ in 0..emergency_count {
-            emergency_scratch.push(Vec::with_capacity(cap));
-            emergency_midi_scratch.push(Vec::with_capacity(midi_cap));
-            emergency_data_value_scratch.push(Vec::with_capacity(data_cap));
-        }
+        let (emergency_scratch, emergency_midi_scratch, emergency_data_value_scratch) =
+            if alloc_emergency {
+                let cap = profile.audio_cap();
+                let midi_cap = profile.midi_cap();
+                let data_cap = profile.data_cap();
+                let emergency_count = profile.emergency_scratch_count();
+                let mut audio = Vec::with_capacity(emergency_count);
+                let mut midi = Vec::with_capacity(emergency_count);
+                let mut data = Vec::with_capacity(emergency_count);
+                for _ in 0..emergency_count {
+                    audio.push(Vec::with_capacity(cap));
+                    midi.push(Vec::with_capacity(midi_cap));
+                    data.push(Vec::with_capacity(data_cap));
+                }
+                (audio, midi, data)
+            } else {
+                (Vec::new(), Vec::new(), Vec::new())
+            };
         Self {
             audio_buckets,
             midi_buckets,
@@ -303,6 +310,20 @@ impl AudioBufferPool {
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             shm_buffers: Vec::new(),
         }
+    }
+
+    #[must_use]
+    fn empty_with_profile(profile: BufferPoolProfile) -> Self {
+        Self::empty_with_profile_inner(profile, true)
+    }
+
+    /// Creates a minimal empty pool with zero pre-allocated bucket backing arrays and
+    /// zero emergency scratch buffers. Call [`Self::warm_audio`], [`Self::warm_midi`],
+    /// and [`Self::warm_data_batches`] off the real-time thread with exact capacities
+    /// for tight embedded SRAM budgets.
+    #[must_use]
+    pub fn empty_compact() -> Self {
+        Self::empty_with_profile_inner(BufferPoolProfile::StudioDefault, false)
     }
 
     /// Creates a new buffer pool using [`BufferPoolProfile::StudioDefault`].
@@ -379,116 +400,168 @@ impl AudioBufferPool {
         POOL_EXHAUSTION_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 
-    /// Pre-allocate buffers for common sizes.
+    fn warm_bucket<T>(
+        local: &mut [Vec<Vec<T>>],
+        global: &[OnceBucket<T>],
+        count: usize,
+        capacity: usize,
+        local_limit: usize,
+        allow_alloc: bool,
+    ) {
+        if count == 0 || capacity == 0 {
+            return;
+        }
+        let idx = capacity.ilog2() as usize;
+        if idx >= local.len() {
+            return;
+        }
+        let target = count.min(local_limit);
+        let current_exact = local[idx]
+            .iter()
+            .filter(|v| v.capacity() >= capacity)
+            .count();
+        let current_higher: usize = local.iter().skip(idx + 1).map(Vec::len).sum();
+        if current_exact + current_higher >= target {
+            return;
+        }
+        if allow_alloc {
+            let missing_slots = local_limit.saturating_sub(local[idx].capacity());
+            if missing_slots > 0 {
+                local[idx].reserve_exact(missing_slots);
+            }
+            ensure_global_bucket(global, idx);
+        } else if local[idx..].iter().all(|b| b.len() >= b.capacity()) {
+            return;
+        }
+        for _ in (current_exact + current_higher)..target {
+            if let Some(mut vec) = try_pop_from_global_buckets(global, capacity) {
+                vec.clear();
+                let dst_idx = (vec.capacity().ilog2() as usize).min(local.len() - 1);
+                if allow_alloc && local[dst_idx].capacity() < local_limit {
+                    let missing = local_limit.saturating_sub(local[dst_idx].capacity());
+                    local[dst_idx].reserve_exact(missing);
+                }
+                if local[dst_idx].len() < local[dst_idx].capacity()
+                    && local[dst_idx].len() < local_limit
+                {
+                    local[dst_idx].push(vec);
+                } else {
+                    if let Some(slot) = global.get(dst_idx)
+                        && let Some(q) = bucket_get(slot)
+                    {
+                        if let Err(rejected) = q.push(vec) {
+                            drop_or_forget_rt(rejected);
+                            POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
+                        }
+                    } else {
+                        drop_or_forget_rt(vec);
+                        POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
+                    }
+                    break;
+                }
+            } else if allow_alloc && local[idx].len() < local_limit {
+                local[idx].push(Vec::with_capacity(capacity));
+            } else {
+                break;
+            }
+        }
+    }
+
+    /// Pre-warms the single local audio bucket for `capacity` samples up to `count`
+    /// buffers (clamped to the profile's local limit) without affecting `in_flight_count`.
+    /// Must be called off the real-time thread; ignores `allow_expansion` so embedded
+    /// callers can explicitly size their pool before locking out RT allocation.
+    pub fn warm_audio(&mut self, count: usize, capacity: usize) {
+        let limit = self.profile.local_audio_limit();
+        Self::warm_bucket(
+            &mut self.audio_buckets,
+            &global_pool().audio_buckets,
+            count,
+            capacity,
+            limit,
+            true,
+        );
+    }
+
+    /// Pre-warms the single local MIDI bucket for `capacity` events up to `count`
+    /// buffers without affecting `in_flight_count`. Call off the real-time thread.
+    pub fn warm_midi(&mut self, count: usize, capacity: usize) {
+        let limit = self.profile.local_midi_limit();
+        Self::warm_bucket(
+            &mut self.midi_buckets,
+            &global_pool().midi_buckets,
+            count,
+            capacity,
+            limit,
+            true,
+        );
+    }
+
+    /// Pre-warms the single local `DataBatch` bucket for `capacity` slots up to `count`
+    /// buffers without affecting `in_flight_count`. Call off the real-time thread.
+    pub fn warm_data_batches(&mut self, count: usize, capacity: usize) {
+        let limit = self.profile.local_batch_limit();
+        Self::warm_bucket(
+            &mut self.data_value_buckets,
+            &global_pool().data_value_buckets,
+            count,
+            capacity,
+            limit,
+            true,
+        );
+    }
+
+    /// Pre-allocate buffers for common sizes without altering `in_flight_count`.
     ///
     /// Reuses buffers already in the global pool (left by previous pool
-    /// instances) before allocating fresh ones.  This prevents unbounded
-    /// accumulation in the global pool across pool create/destroy cycles.
+    /// instances) before allocating fresh ones.
     pub fn prewarm(&mut self) {
         let (audio_prewarm_count, midi_prewarm_count, data_prewarm_count) =
             self.profile.prewarm_counts();
-        let global = global_pool();
-        let cap = self.profile.audio_cap();
-        for _ in 0..audio_prewarm_count {
-            let vec = try_pop_from_global_buckets(&global.audio_buckets, cap)
-                .unwrap_or_else(|| Vec::with_capacity(cap));
-            self.return_vec_f32(vec);
-        }
-
-        // Pre-warm MIDI buffers.
-        let midi_capacity = self.profile.midi_cap();
-        for _ in 0..midi_prewarm_count {
-            let vec = try_pop_from_global_buckets(&global.midi_buckets, midi_capacity)
-                .unwrap_or_else(|| Vec::with_capacity(midi_capacity));
-            self.return_midi_buffer(PooledBuffer::new(vec));
-        }
-
-        // Pre-warm DataValue buckets (node inputs/outputs containers — Mixer/Sequencer have >80 ports).
-        let data_capacity = self.profile.data_cap();
-        for _ in 0..data_prewarm_count {
-            let vec = try_pop_from_global_buckets(&global.data_value_buckets, data_capacity)
-                .unwrap_or_else(|| Vec::with_capacity(data_capacity));
-            self.return_data_value_vec(vec);
-        }
+        self.warm_audio(audio_prewarm_count, self.profile.audio_cap());
+        self.warm_midi(midi_prewarm_count, self.profile.midi_cap());
+        self.warm_data_batches(data_prewarm_count, self.profile.data_cap());
     }
 
     /// Ensures at least `min_buffers` pre-allocated audio buffers, MIDI buffers,
     /// and `DataBatch` instances are present in the local pool before entering a
-    /// real-time processing section.
+    /// real-time processing section (without altering `in_flight_count`).
     ///
-    /// In steady state, when local buckets already hold at least `min_buffers`
-    /// entries of sufficient capacity, this performs a simple count check and
-    /// does zero allocations.
+    /// Respects `self.allow_expansion` (and skips allocation on real-time threads).
+    /// When `allow_expansion` is `false` (the default on `embedded-dsp` / `no_std`),
+    /// call [`Self::warm_audio`], [`Self::warm_midi`], and [`Self::warm_data_batches`]
+    /// with exact target capacities instead.
     pub fn ensure_warm(&mut self, min_buffers: usize) {
         #[cfg(feature = "std")]
         let in_rt = crate::safety::is_in_real_time_context();
         #[cfg(not(feature = "std"))]
         let in_rt = false;
         let can_expand = self.allow_expansion && !in_rt;
-
-        let audio_target = min_buffers.min(self.profile.local_audio_limit());
-        let cap = self.profile.audio_cap();
-        let bucket_idx = cap.max(1).ilog2() as usize;
-        let current_audio: usize = self
-            .audio_buckets
-            .iter()
-            .skip(bucket_idx)
-            .map(Vec::len)
-            .sum();
-        if current_audio < audio_target {
-            let global = global_pool();
-            for _ in current_audio..audio_target {
-                if let Some(vec) = try_pop_from_global_buckets(&global.audio_buckets, cap) {
-                    self.return_vec_f32(vec);
-                } else if can_expand {
-                    self.return_vec_f32(Vec::with_capacity(cap));
-                } else {
-                    break;
-                }
-            }
-        }
-
-        let midi_target = min_buffers.min(self.profile.local_midi_limit());
-        let midi_capacity: usize = self.profile.midi_cap();
-        let midi_idx = midi_capacity.max(1).ilog2() as usize;
-        let current_midi: usize = self.midi_buckets.iter().skip(midi_idx).map(Vec::len).sum();
-        if current_midi < midi_target {
-            let global = global_pool();
-            for _ in current_midi..midi_target {
-                if let Some(vec) = try_pop_from_global_buckets(&global.midi_buckets, midi_capacity)
-                {
-                    self.return_midi_buffer(PooledBuffer::new(vec));
-                } else if can_expand {
-                    self.return_midi_buffer(PooledBuffer::new(Vec::with_capacity(midi_capacity)));
-                } else {
-                    break;
-                }
-            }
-        }
-
-        let data_target = min_buffers.min(self.profile.local_batch_limit());
-        let data_capacity: usize = self.profile.data_cap();
-        let data_idx = data_capacity.max(1).ilog2() as usize;
-        let current_data: usize = self
-            .data_value_buckets
-            .iter()
-            .skip(data_idx)
-            .map(Vec::len)
-            .sum();
-        if current_data < data_target {
-            let global = global_pool();
-            for _ in current_data..data_target {
-                if let Some(vec) =
-                    try_pop_from_global_buckets(&global.data_value_buckets, data_capacity)
-                {
-                    self.return_data_value_vec(vec);
-                } else if can_expand {
-                    self.return_data_value_vec(Vec::with_capacity(data_capacity));
-                } else {
-                    break;
-                }
-            }
-        }
+        let global = global_pool();
+        Self::warm_bucket(
+            &mut self.audio_buckets,
+            &global.audio_buckets,
+            min_buffers,
+            self.profile.audio_cap(),
+            self.profile.local_audio_limit(),
+            can_expand,
+        );
+        Self::warm_bucket(
+            &mut self.midi_buckets,
+            &global.midi_buckets,
+            min_buffers,
+            self.profile.midi_cap(),
+            self.profile.local_midi_limit(),
+            can_expand,
+        );
+        Self::warm_bucket(
+            &mut self.data_value_buckets,
+            &global.data_value_buckets,
+            min_buffers,
+            self.profile.data_cap(),
+            self.profile.local_batch_limit(),
+            can_expand,
+        );
     }
 
     fn flush_to_global(&mut self) {
@@ -503,7 +576,7 @@ impl AudioBufferPool {
     pub fn rebalance_excess_to_global(&mut self, keep_per_bucket: usize) {
         let global = global_pool();
         for (idx, bucket) in self.audio_buckets.iter_mut().enumerate() {
-            if let Some(queue) = global.audio_buckets.get(idx) {
+            if let Some(queue) = global.audio_buckets.get(idx).and_then(bucket_get) {
                 while bucket.len() > keep_per_bucket {
                     let Some(vec) = bucket.pop() else { break };
                     if let Err(rejected) = queue.push(vec) {
@@ -514,7 +587,7 @@ impl AudioBufferPool {
             }
         }
         for (idx, bucket) in self.midi_buckets.iter_mut().enumerate() {
-            if let Some(queue) = global.midi_buckets.get(idx) {
+            if let Some(queue) = global.midi_buckets.get(idx).and_then(bucket_get) {
                 while bucket.len() > keep_per_bucket {
                     let Some(vec) = bucket.pop() else { break };
                     if let Err(rejected) = queue.push(vec) {
@@ -525,7 +598,7 @@ impl AudioBufferPool {
             }
         }
         for (idx, bucket) in self.data_value_buckets.iter_mut().enumerate() {
-            if let Some(queue) = global.data_value_buckets.get(idx) {
+            if let Some(queue) = global.data_value_buckets.get(idx).and_then(bucket_get) {
                 while bucket.len() > keep_per_bucket {
                     let Some(vec) = bucket.pop() else { break };
                     if let Err(rejected) = queue.push(vec) {
@@ -598,12 +671,17 @@ impl AudioBufferPool {
         crate::graph::AutomationBuffer::new(PooledBuffer::new(vec))
     }
 
+    #[inline]
     pub(crate) fn get_vec_f32(&mut self, capacity: usize) -> Vec<f32> {
         self.in_flight_count = self.in_flight_count.saturating_add(1);
         if let Some(vec) = try_pop_from_local_buckets(&mut self.audio_buckets, capacity) {
             return vec;
         }
+        self.get_vec_f32_slow(capacity)
+    }
 
+    #[inline(never)]
+    fn get_vec_f32_slow(&mut self, capacity: usize) -> Vec<f32> {
         if let Some(vec) = try_pop_from_global_buckets(&global_pool().audio_buckets, capacity) {
             return vec;
         }
@@ -688,7 +766,8 @@ impl AudioBufferPool {
     pub(crate) fn return_vec_f32(&mut self, mut vec: Vec<f32>) {
         self.in_flight_count = self.in_flight_count.saturating_sub(1);
         vec.clear();
-        if self.emergency_scratch.len() < EMERGENCY_SCRATCH_COUNT
+        if self.emergency_scratch.len() < self.emergency_scratch.capacity()
+            && self.emergency_scratch.len() < EMERGENCY_SCRATCH_COUNT
             && vec.capacity() >= MAX_FRAMES * MAX_CHANNELS
         {
             self.emergency_scratch.push(vec);
@@ -698,6 +777,8 @@ impl AudioBufferPool {
             &mut self.audio_buckets,
             &global_pool().audio_buckets,
             vec,
+            self.profile.local_audio_limit(),
+            self.allow_expansion,
             &mut self.leak_count,
         );
     }
@@ -741,8 +822,8 @@ impl AudioBufferPool {
                 return PooledBuffer::new(vec);
             }
         }
-        for queue in global_pool().midi_buckets.iter().rev() {
-            if let Some(mut vec) = queue.pop() {
+        for slot in global_pool().midi_buckets.iter().rev() {
+            if let Some(mut vec) = bucket_get(slot).and_then(crossbeam_queue::ArrayQueue::pop) {
                 vec.clear();
                 return PooledBuffer::new(vec);
             }
@@ -764,7 +845,8 @@ impl AudioBufferPool {
         self.in_flight_count = self.in_flight_count.saturating_sub(1);
         let mut vec = buf.into_inner();
         vec.clear();
-        if self.emergency_midi_scratch.len() < EMERGENCY_SCRATCH_COUNT
+        if self.emergency_midi_scratch.len() < self.emergency_midi_scratch.capacity()
+            && self.emergency_midi_scratch.len() < EMERGENCY_SCRATCH_COUNT
             && vec.capacity() >= MIDI_SCRATCH_CAPACITY
         {
             self.emergency_midi_scratch.push(vec);
@@ -774,6 +856,8 @@ impl AudioBufferPool {
             &mut self.midi_buckets,
             &global_pool().midi_buckets,
             vec,
+            self.profile.local_midi_limit(),
+            self.allow_expansion,
             &mut self.leak_count,
         );
     }
@@ -807,12 +891,17 @@ impl AudioBufferPool {
     /// exceeds the largest pre-allocated bucket or the pool is exhausted, this records
     /// pool exhaustion and returns the largest available pre-allocated vector (or `Vec::new()`
     /// as last resort, never panicking on the real-time audio thread).
+    #[inline]
     pub fn get_data_value_vec(&mut self, capacity: usize) -> Vec<crate::graph::DataValue> {
         self.in_flight_count = self.in_flight_count.saturating_add(1);
         if let Some(vec) = try_pop_from_local_buckets(&mut self.data_value_buckets, capacity) {
             return vec;
         }
+        self.get_data_value_vec_slow(capacity)
+    }
 
+    #[inline(never)]
+    fn get_data_value_vec_slow(&mut self, capacity: usize) -> Vec<crate::graph::DataValue> {
         if let Some(vec) = try_pop_from_global_buckets(&global_pool().data_value_buckets, capacity)
         {
             return vec;
@@ -838,8 +927,8 @@ impl AudioBufferPool {
                 return vec;
             }
         }
-        for queue in global_pool().data_value_buckets.iter().rev() {
-            if let Some(mut vec) = queue.pop() {
+        for slot in global_pool().data_value_buckets.iter().rev() {
+            if let Some(mut vec) = bucket_get(slot).and_then(crossbeam_queue::ArrayQueue::pop) {
                 vec.clear();
                 return vec;
             }
@@ -854,8 +943,8 @@ impl AudioBufferPool {
     /// Returns a `Vec<DataValue>` container to the pool, guaranteeing that all contained buffers are also returned.
     pub fn return_data_value_vec(&mut self, mut vec: Vec<crate::graph::DataValue>) {
         self.in_flight_count = self.in_flight_count.saturating_sub(1);
-        for val in &mut vec {
-            match core::mem::replace(val, crate::graph::DataValue::Control(0.0)) {
+        while let Some(val) = vec.pop() {
+            match val {
                 crate::graph::DataValue::Audio(buf) => self.return_audio_buffer(buf),
                 crate::graph::DataValue::Midi(buf) => self.return_midi_buffer(buf),
                 crate::graph::DataValue::Automation(buf) => {
@@ -864,8 +953,8 @@ impl AudioBufferPool {
                 _ => {}
             }
         }
-        vec.clear();
-        if self.emergency_data_value_scratch.len() < EMERGENCY_SCRATCH_COUNT
+        if self.emergency_data_value_scratch.len() < self.emergency_data_value_scratch.capacity()
+            && self.emergency_data_value_scratch.len() < EMERGENCY_SCRATCH_COUNT
             && vec.capacity() >= DATA_VALUE_SCRATCH_CAPACITY
         {
             self.emergency_data_value_scratch.push(vec);
@@ -876,6 +965,8 @@ impl AudioBufferPool {
             &mut self.data_value_buckets,
             &global_pool().data_value_buckets,
             vec,
+            self.profile.local_batch_limit(),
+            self.allow_expansion,
             &mut self.leak_count,
         );
     }

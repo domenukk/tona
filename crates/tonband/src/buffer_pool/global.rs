@@ -1,6 +1,6 @@
 //! Global buffer pool, constants, statics, and bucket-management helpers.
 
-use alloc::vec::Vec;
+use alloc::{boxed::Box, vec::Vec};
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use crossbeam_queue::ArrayQueue;
@@ -179,10 +179,61 @@ impl Drop for PoolExpansionGuard {
     }
 }
 
+#[cfg(not(feature = "std"))]
+pub type OnceBucket<T> = spin::Once<Box<ArrayQueue<Vec<T>>>>;
+#[cfg(feature = "std")]
+pub type OnceBucket<T> = std::sync::OnceLock<Box<ArrayQueue<Vec<T>>>>;
+
+#[inline(always)]
+pub fn bucket_get<T>(slot: &OnceBucket<T>) -> Option<&ArrayQueue<Vec<T>>> {
+    slot.get().map(Box::as_ref)
+}
+
+pub fn bucket_get_or_init<T>(slot: &OnceBucket<T>) -> &ArrayQueue<Vec<T>> {
+    #[cfg(feature = "std")]
+    {
+        slot.get_or_init(|| Box::new(ArrayQueue::new(GLOBAL_POOL_LIMIT)))
+            .as_ref()
+    }
+    #[cfg(not(feature = "std"))]
+    {
+        slot.call_once(|| Box::new(ArrayQueue::new(GLOBAL_POOL_LIMIT)))
+            .as_ref()
+    }
+}
+
+pub fn ensure_global_bucket<T>(buckets: &[OnceBucket<T>], idx: usize) {
+    if let Some(slot) = buckets.get(idx) {
+        let _queue = bucket_get_or_init(slot);
+    }
+}
+
+#[cfg(feature = "std")]
+#[inline(always)]
+pub fn can_alloc_now(allow_expansion: bool) -> bool {
+    allow_expansion && !crate::safety::is_in_real_time_context()
+}
+
+#[cfg(not(feature = "std"))]
+#[inline(always)]
+pub const fn can_alloc_now(allow_expansion: bool) -> bool {
+    allow_expansion
+}
+
+#[inline(always)]
+pub fn drop_or_forget_rt<T>(rejected: Vec<T>) {
+    #[cfg(feature = "std")]
+    if crate::safety::is_in_real_time_context() {
+        core::mem::forget(rejected);
+        return;
+    }
+    drop(rejected);
+}
+
 pub struct GlobalBufferPool {
-    pub(crate) audio_buckets: Vec<ArrayQueue<Vec<f32>>>,
-    pub(crate) midi_buckets: Vec<ArrayQueue<Vec<TimedMidiEvent>>>,
-    pub(crate) data_value_buckets: Vec<ArrayQueue<Vec<crate::graph::DataValue>>>,
+    pub(crate) audio_buckets: Vec<OnceBucket<f32>>,
+    pub(crate) midi_buckets: Vec<OnceBucket<TimedMidiEvent>>,
+    pub(crate) data_value_buckets: Vec<OnceBucket<crate::graph::DataValue>>,
 }
 
 #[cfg(not(feature = "std"))]
@@ -201,37 +252,39 @@ pub fn global_pool() -> &'static GlobalBufferPool {
     }
 }
 
+fn new_once_buckets<T>() -> Vec<OnceBucket<T>> {
+    let mut buckets = Vec::with_capacity(NUM_BUCKETS);
+    for _ in 0..NUM_BUCKETS {
+        buckets.push(OnceBucket::new());
+    }
+    buckets
+}
+
 fn create_global_pool() -> GlobalBufferPool {
-    let mut audio_buckets = Vec::with_capacity(NUM_BUCKETS);
-    for _ in 0..NUM_BUCKETS {
-        audio_buckets.push(ArrayQueue::new(GLOBAL_POOL_LIMIT));
-    }
-    let mut midi_buckets = Vec::with_capacity(NUM_BUCKETS);
-    for _ in 0..NUM_BUCKETS {
-        midi_buckets.push(ArrayQueue::new(GLOBAL_POOL_LIMIT));
-    }
-    let mut data_value_buckets = Vec::with_capacity(NUM_BUCKETS);
-    for _ in 0..NUM_BUCKETS {
-        data_value_buckets.push(ArrayQueue::new(GLOBAL_POOL_LIMIT));
-    }
     GlobalBufferPool {
-        audio_buckets,
-        midi_buckets,
-        data_value_buckets,
+        audio_buckets: new_once_buckets(),
+        midi_buckets: new_once_buckets(),
+        data_value_buckets: new_once_buckets(),
     }
 }
 
 /// Clears the global pool and resets leak counters. Useful for tests.
 pub fn clear_global_pool() {
     let global = global_pool();
-    for bucket in &global.audio_buckets {
-        while bucket.pop().is_some() {}
+    for slot in &global.audio_buckets {
+        if let Some(bucket) = bucket_get(slot) {
+            while bucket.pop().is_some() {}
+        }
     }
-    for bucket in &global.midi_buckets {
-        while bucket.pop().is_some() {}
+    for slot in &global.midi_buckets {
+        if let Some(bucket) = bucket_get(slot) {
+            while bucket.pop().is_some() {}
+        }
     }
-    for bucket in &global.data_value_buckets {
-        while bucket.pop().is_some() {}
+    for slot in &global.data_value_buckets {
+        if let Some(bucket) = bucket_get(slot) {
+            while bucket.pop().is_some() {}
+        }
     }
     POOL_LEAK_COUNT.store(0, core::sync::atomic::Ordering::Relaxed);
     POOL_EXHAUSTION_COUNT.store(0, core::sync::atomic::Ordering::Relaxed);
@@ -241,46 +294,57 @@ pub fn clear_global_pool() {
 
 /// Shared logic for returning a `Vec<T>` to the appropriate global bucket.
 /// Increments `POOL_LEAK_COUNT` if the global queue is full.
-pub fn return_vec_to_global_buckets<T>(mut vec: Vec<T>, buckets: &[ArrayQueue<Vec<T>>]) {
+pub fn return_vec_to_global_buckets<T>(mut vec: Vec<T>, buckets: &[OnceBucket<T>]) {
     vec.clear();
     let cap = vec.capacity();
     if cap == 0 {
         return;
     }
     let idx = cap.ilog2() as usize;
-    let Some(queue) = buckets.get(idx) else {
+    let Some(slot) = buckets.get(idx) else {
+        return;
+    };
+    let queue = if can_alloc_now(ALLOW_POOL_EXPANSION.load(Ordering::Relaxed)) {
+        bucket_get_or_init(slot)
+    } else if let Some(existing) = bucket_get(slot) {
+        existing
+    } else {
+        drop_or_forget_rt(vec);
+        POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
         return;
     };
     if let Err(rejected) = queue.push(vec) {
-        #[cfg(feature = "std")]
-        if crate::safety::is_in_real_time_context() {
-            core::mem::forget(rejected);
-        }
-        #[cfg(not(feature = "std"))]
-        drop(rejected);
+        drop_or_forget_rt(rejected);
         POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
     }
 }
 
 /// Flushes all local buckets into the corresponding global `ArrayQueue` buckets.
 ///
-/// Each local bucket is drained and its buffers pushed to the matching global
-/// queue. Buffers that cannot fit are dropped and counted via `POOL_LEAK_COUNT`.
-pub fn flush_buckets_to_global<T>(local: &mut [Vec<Vec<T>>], global: &[ArrayQueue<Vec<T>>]) {
+/// Each non-empty local bucket is drained and its buffers pushed to the matching
+/// global queue without allocating queues for untouched buckets.
+pub fn flush_buckets_to_global<T>(local: &mut [Vec<Vec<T>>], global: &[OnceBucket<T>]) {
+    let allow_init = can_alloc_now(ALLOW_POOL_EXPANSION.load(Ordering::Relaxed));
     for (idx, bucket) in local.iter_mut().enumerate() {
-        let Some(queue) = global.get(idx) else {
+        if bucket.is_empty() {
+            continue;
+        }
+        let Some(slot) = global.get(idx) else {
             continue;
         };
+        let queue = if allow_init {
+            Some(bucket_get_or_init(slot))
+        } else {
+            bucket_get(slot)
+        };
         for vec in bucket.drain(..) {
-            if let Err(rejected) = queue.push(vec) {
-                // Global pool full — buffer dropped. Cannot log here because
-                // this runs during TLS destruction where tracing may be torn down.
-                #[cfg(feature = "std")]
-                if crate::safety::is_in_real_time_context() {
-                    core::mem::forget(rejected);
+            if let Some(q) = queue {
+                if let Err(rejected) = q.push(vec) {
+                    drop_or_forget_rt(rejected);
+                    POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
                 }
-                #[cfg(not(feature = "std"))]
-                drop(rejected);
+            } else {
+                drop_or_forget_rt(vec);
                 POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
             }
         }
@@ -289,22 +353,25 @@ pub fn flush_buckets_to_global<T>(local: &mut [Vec<Vec<T>>], global: &[ArrayQueu
 
 /// Pops a `Vec` with at least `capacity` from local buckets.
 ///
-/// Buckets are indexed by `floor(log2(capacity))`. Within the starting
-/// bucket some entries may be undersized, so we scan there. All higher
-/// buckets are guaranteed to hold buffers ≥ `capacity`, so a simple
-/// `pop()` suffices — `O(1)` in the common case.
+/// Buckets are indexed by `floor(log2(capacity))`. Within the starting bucket we
+/// scan in LIFO order (`rposition`) for cache locality and avoid `swap_remove`
+/// (which emits a `memmove` call on `no_std` targets). All higher buckets hold
+/// buffers guaranteed `>= capacity`, so a simple `pop()` suffices.
+#[inline]
 pub fn try_pop_from_local_buckets<T>(
     buckets: &mut [Vec<Vec<T>>],
     capacity: usize,
 ) -> Option<Vec<T>> {
     let start = capacity.max(1).ilog2() as usize;
-    // Starting bucket: may contain undersized entries, scan for a fit.
     if let Some(bucket) = buckets.get_mut(start)
-        && let Some(pos) = bucket.iter().position(|v| v.capacity() >= capacity)
+        && let Some(pos) = bucket.iter().rposition(|v| v.capacity() >= capacity)
     {
-        return Some(bucket.swap_remove(pos));
+        let last = bucket.pop()?;
+        if pos == bucket.len() {
+            return Some(last);
+        }
+        return Some(core::mem::replace(&mut bucket[pos], last));
     }
-    // Higher buckets: every entry is guaranteed large enough, just pop.
     for bucket in buckets.iter_mut().skip(start + 1) {
         if let Some(vec) = bucket.pop() {
             return Some(vec);
@@ -313,14 +380,15 @@ pub fn try_pop_from_local_buckets<T>(
     None
 }
 
-/// Scans global `ArrayQueue` buckets for a `Vec` with at least the requested
-/// capacity. Returns `None` when no suitable buffer exists.
+/// Scans initialized global `ArrayQueue` buckets for a `Vec` with at least the
+/// requested capacity. Never allocates untouched buckets.
+#[inline(never)]
 pub fn try_pop_from_global_buckets<T>(
-    buckets: &[ArrayQueue<Vec<T>>],
+    buckets: &[OnceBucket<T>],
     capacity: usize,
 ) -> Option<Vec<T>> {
     let start = capacity.max(1).ilog2() as usize;
-    if let Some(queue) = buckets.get(start) {
+    if let Some(queue) = buckets.get(start).and_then(bucket_get) {
         let count = queue.len();
         for _ in 0..count {
             if let Some(vec) = queue.pop() {
@@ -329,33 +397,70 @@ pub fn try_pop_from_global_buckets<T>(
                 }
                 if let Err(rejected) = queue.push(vec) {
                     POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
-                    #[cfg(feature = "std")]
-                    if crate::safety::is_in_real_time_context() {
-                        core::mem::forget(rejected);
-                    }
-                    #[cfg(not(feature = "std"))]
-                    core::mem::drop(rejected);
+                    drop_or_forget_rt(rejected);
                 }
             } else {
                 break;
             }
         }
     }
-    for queue in buckets.iter().skip(start + 1) {
-        if let Some(vec) = queue.pop() {
+    for slot in buckets.iter().skip(start + 1) {
+        if let Some(vec) = bucket_get(slot).and_then(ArrayQueue::pop) {
             return Some(vec);
         }
     }
     None
 }
 
+#[inline(never)]
+fn return_to_local_or_global_slow<T>(
+    local: &mut [Vec<Vec<T>>],
+    global: &[OnceBucket<T>],
+    vec: Vec<T>,
+    idx: usize,
+    local_limit: usize,
+    allow_expansion: bool,
+    pool_leaks: &mut usize,
+) {
+    let allow_alloc = can_alloc_now(allow_expansion);
+    if idx < local.len() && local[idx].len() < local_limit && allow_alloc {
+        let missing = local_limit.saturating_sub(local[idx].capacity());
+        if missing > 0 {
+            local[idx].reserve_exact(missing);
+        }
+        local[idx].push(vec);
+        return;
+    }
+    if let Some(slot) = global.get(idx) {
+        let queue = if allow_alloc {
+            Some(bucket_get_or_init(slot))
+        } else {
+            bucket_get(slot)
+        };
+        if let Some(q) = queue {
+            match q.push(vec) {
+                Ok(()) => return,
+                Err(rejected) => drop_or_forget_rt(rejected),
+            }
+        } else {
+            drop_or_forget_rt(vec);
+        }
+    } else {
+        drop_or_forget_rt(vec);
+    }
+    *pool_leaks = pool_leaks.saturating_add(1);
+    POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
+}
+
 /// Returns a `Vec` to the appropriate local bucket, overflowing into the global
-/// queue when the local bucket is at capacity and incrementing `pool_leaks` when
-/// both the local bucket and global `ArrayQueue` are full.
+/// queue when full (or when the bucket was never reserved and allocation is disallowed).
+#[inline]
 pub fn return_to_local_or_global<T>(
     local: &mut [Vec<Vec<T>>],
-    global: &[ArrayQueue<Vec<T>>],
+    global: &[OnceBucket<T>],
     vec: Vec<T>,
+    local_limit: usize,
+    allow_expansion: bool,
     pool_leaks: &mut usize,
 ) {
     let cap = vec.capacity();
@@ -363,42 +468,22 @@ pub fn return_to_local_or_global<T>(
         return;
     }
     let idx = cap.ilog2() as usize;
-    if idx >= local.len() {
-        *pool_leaks = pool_leaks.saturating_add(1);
-        POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
-        #[cfg(feature = "std")]
-        if crate::safety::is_in_real_time_context() {
-            core::mem::forget(vec);
-        }
+    if let Some(bucket) = local.get_mut(idx)
+        && bucket.len() < bucket.capacity()
+        && bucket.len() < local_limit
+    {
+        bucket.push(vec);
         return;
     }
-
-    if local[idx].len() >= LOCAL_POOL_LIMIT {
-        if let Some(queue) = global.get(idx) {
-            if let Err(rejected) = queue.push(vec) {
-                *pool_leaks = pool_leaks.saturating_add(1);
-                POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
-                #[cfg(feature = "std")]
-                if crate::safety::is_in_real_time_context() {
-                    core::mem::forget(rejected);
-                }
-                #[cfg(not(feature = "std"))]
-                core::mem::drop(rejected);
-            }
-        } else {
-            *pool_leaks = pool_leaks.saturating_add(1);
-            POOL_LEAK_COUNT.fetch_add(1, Ordering::Relaxed);
-            #[cfg(feature = "std")]
-            if crate::safety::is_in_real_time_context() {
-                core::mem::forget(vec);
-            }
-        }
-    } else {
-        if local[idx].capacity() == 0 {
-            local[idx].reserve_exact(LOCAL_POOL_LIMIT);
-        }
-        local[idx].push(vec);
-    }
+    return_to_local_or_global_slow(
+        local,
+        global,
+        vec,
+        idx,
+        local_limit,
+        allow_expansion,
+        pool_leaks,
+    );
 }
 
 /// Interleaves planar audio data (one `Vec` per channel) into a single

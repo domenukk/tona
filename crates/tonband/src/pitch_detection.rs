@@ -11,6 +11,13 @@ use alloc::vec::Vec;
 
 use num_complex::Complex;
 
+// Called by path: `f32::mul_add` is std-only, and whether std's inherent method is in
+// scope depends on the rest of the build (no_std aarch64 hosts take the NEON path too).
+#[cfg(any(
+    all(feature = "std", any(target_arch = "x86", target_arch = "x86_64")),
+    all(target_arch = "aarch64", any(feature = "std", target_feature = "neon"))
+))]
+use crate::fast_math::ext::MissingFloatExt;
 use crate::{
     dsp::microfft_wrapper::{Fft4096, FftImpl},
     fast_math::ext::FastMathExt,
@@ -377,10 +384,10 @@ fn finish_quad_tau_tail(
         let d1 = x - signal[j + tau + 1];
         let d2 = x - signal[j + tau + 2];
         let d3 = x - signal[j + tau + 3];
-        sums[0] = d0.mul_add(d0, sums[0]);
-        sums[1] = d1.mul_add(d1, sums[1]);
-        sums[2] = d2.mul_add(d2, sums[2]);
-        sums[3] = d3.mul_add(d3, sums[3]);
+        sums[0] = MissingFloatExt::mul_add(d0, d0, sums[0]);
+        sums[1] = MissingFloatExt::mul_add(d1, d1, sums[1]);
+        sums[2] = MissingFloatExt::mul_add(d2, d2, sums[2]);
+        sums[3] = MissingFloatExt::mul_add(d3, d3, sums[3]);
         j += 1;
     }
     out_diff[tau..tau + QUAD_TAU_STEP].copy_from_slice(&sums);
@@ -402,7 +409,7 @@ fn finish_single_tau_tail(
     let mut j = j_start;
     while j < window_len {
         let d = signal[j] - signal[j + tau];
-        sum = d.mul_add(d, sum);
+        sum = MissingFloatExt::mul_add(d, d, sum);
         j += 1;
     }
     sum
