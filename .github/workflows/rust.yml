@@ -137,8 +137,8 @@ jobs:
 
       - name: Run tests (tonalang)
         run: |
-          cargo test -j 4 -p tonalang -- --test-threads=2
-          cargo clean -p tonalang
+          cargo test -j 4 -p tonalang --profile perf-dev -- --test-threads=2
+          rm -rf target/perf-dev
           df -h /
 
       - name: Run tests (tonband, vut, and remaining workspace crates)
@@ -573,6 +573,12 @@ jobs:
           cp target/release/tonalang.dll target/ffi_dlls/tonalang.dll
           cp target/release/tona_studio_native.dll target/ffi_dlls/tona_studio_native.dll
           cp target/ffi_dlls/*.dll target/debug/
+          df -h .
+
+      - name: Run release licenses and readmes test on Windows
+        if: matrix.os == 'windows-latest'
+        run: |
+          cargo test --release -j 4 -p tonalang --test release_licenses_and_readmes_test -- --test-threads=2
           rm -rf target/release
           df -h .
 
@@ -581,11 +587,6 @@ jobs:
         run: |
           cargo test -j 4 -p tonband -p tona-studio-protocol -p tona-studio-core -p tona-project-store -p vut-core -p vut -p vut-audio --lib -- --test-threads=2
           cargo clean -p vut -p vut-audio
-
-      - name: Run release licenses and readmes test on Windows
-        if: matrix.os == 'windows-latest'
-        run: |
-          cargo test -j 4 -p tonalang --test release_licenses_and_readmes_test -- --test-threads=2
 
       - name: Run tona-studio-native and m37_2 synthetic guards on Windows
         if: matrix.os == 'windows-latest'

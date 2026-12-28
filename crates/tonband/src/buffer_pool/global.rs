@@ -231,41 +231,24 @@ pub fn drop_or_forget_rt<T>(rejected: Vec<T>) {
 }
 
 pub struct GlobalBufferPool {
-    pub(crate) audio_buckets: Vec<OnceBucket<f32>>,
-    pub(crate) midi_buckets: Vec<OnceBucket<TimedMidiEvent>>,
-    pub(crate) data_value_buckets: Vec<OnceBucket<crate::graph::DataValue>>,
+    pub(crate) audio_buckets: [OnceBucket<f32>; NUM_BUCKETS],
+    pub(crate) midi_buckets: [OnceBucket<TimedMidiEvent>; NUM_BUCKETS],
+    pub(crate) data_value_buckets: [OnceBucket<crate::graph::DataValue>; NUM_BUCKETS],
 }
 
-#[cfg(not(feature = "std"))]
-static GLOBAL_POOL: spin::Once<GlobalBufferPool> = spin::Once::new();
-#[cfg(feature = "std")]
-static GLOBAL_POOL: std::sync::OnceLock<GlobalBufferPool> = std::sync::OnceLock::new();
-
-pub fn global_pool() -> &'static GlobalBufferPool {
-    #[cfg(feature = "std")]
-    {
-        GLOBAL_POOL.get_or_init(create_global_pool)
-    }
-    #[cfg(not(feature = "std"))]
-    {
-        GLOBAL_POOL.call_once(create_global_pool)
-    }
+const fn new_once_buckets<T>() -> [OnceBucket<T>; NUM_BUCKETS] {
+    [const { OnceBucket::new() }; NUM_BUCKETS]
 }
 
-fn new_once_buckets<T>() -> Vec<OnceBucket<T>> {
-    let mut buckets = Vec::with_capacity(NUM_BUCKETS);
-    for _ in 0..NUM_BUCKETS {
-        buckets.push(OnceBucket::new());
-    }
-    buckets
-}
+static GLOBAL_POOL: GlobalBufferPool = GlobalBufferPool {
+    audio_buckets: new_once_buckets(),
+    midi_buckets: new_once_buckets(),
+    data_value_buckets: new_once_buckets(),
+};
 
-fn create_global_pool() -> GlobalBufferPool {
-    GlobalBufferPool {
-        audio_buckets: new_once_buckets(),
-        midi_buckets: new_once_buckets(),
-        data_value_buckets: new_once_buckets(),
-    }
+#[inline(always)]
+pub const fn global_pool() -> &'static GlobalBufferPool {
+    &GLOBAL_POOL
 }
 
 /// Clears the global pool and resets leak counters. Useful for tests.
@@ -424,9 +407,9 @@ fn return_to_local_or_global_slow<T>(
 ) {
     let allow_alloc = can_alloc_now(allow_expansion);
     if idx < local.len() && local[idx].len() < local_limit && allow_alloc {
-        let missing = local_limit.saturating_sub(local[idx].capacity());
-        if missing > 0 {
-            local[idx].reserve_exact(missing);
+        if local[idx].capacity() < local_limit {
+            let additional = local_limit.saturating_sub(local[idx].len());
+            local[idx].reserve_exact(additional);
         }
         local[idx].push(vec);
         return;

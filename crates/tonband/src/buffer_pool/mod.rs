@@ -769,9 +769,26 @@ mod tests {
             .filter(|b| b.capacity() > 0)
             .count();
         assert_eq!(allocated_audio_buckets, 1);
+        let idx256 = 256_usize.ilog2() as usize;
+        assert_eq!(
+            pool.audio_buckets[idx256].capacity(),
+            4,
+            "compact warm_audio must reserve exact requested slot count"
+        );
+        let idx6 = 6_usize.ilog2() as usize;
+        assert_eq!(
+            pool.data_value_buckets[idx6].capacity(),
+            2,
+            "compact warm_data_batches must reserve exact requested slot count"
+        );
 
         let a = pool.get_audio_buffer(128, 2);
-        let b = pool.get_audio_buffer(128, 2);
+        assert!(a.silent);
+        assert!(a.as_raw().iter().all(|&s| s == 0.0));
+        let b = pool.get_stereo_audio_buffer_from_planar(&[0.25, -0.5], &[0.75, -1.0]);
+        assert!(!b.silent);
+        assert_eq!(b.channels, 2);
+        assert_eq!(b.as_raw(), &[0.25, 0.75, -0.5, -1.0]);
         let b_ptr = b.as_raw().as_ptr();
         assert_eq!(pool.in_flight_count(), 2);
         pool.return_audio_buffer(a);
@@ -800,5 +817,28 @@ mod tests {
         let prewarmed = AudioBufferPool::new();
         assert_eq!(prewarmed.in_flight_count(), 0);
         set_allow_pool_expansion(true);
+
+        // Regression: `get_stereo_audio_buffer_from_planar` must reserve at least
+        // `requested_samples` when an undersized buffer is recycled on an expanding pool,
+        // and `warm_audio` on a compact pool must grow capacity when called with a larger count.
+        let mut growing = AudioBufferPool::empty_compact();
+        growing.warm_audio(4, 256);
+        assert_eq!(growing.audio_buckets[idx256].capacity(), 4);
+        growing.warm_audio(6, 256);
+        assert_eq!(growing.audio_buckets[idx256].capacity(), 6);
+        assert_eq!(growing.audio_buckets[idx256].len(), 6);
+
+        let mut expanding = AudioBufferPool::empty_compact();
+        expanding.set_expansion_policy(true);
+        expanding.audio_buckets[idx256].push(Vec::with_capacity(6));
+        let left = [0.5_f32; 8];
+        let right = [-0.5_f32; 8];
+        // Popping an empty bucket or undersized emergency scratch must never panic.
+        expanding.emergency_scratch.push(Vec::with_capacity(10));
+        expanding.audio_buckets[idx256].clear();
+        let out = expanding.get_stereo_audio_buffer_from_planar(&left, &right);
+        assert_eq!(out.as_raw().len(), 16);
+        assert_eq!(out.as_raw()[0], 0.5);
+        assert_eq!(out.as_raw()[15], -0.5);
     }
 }
