@@ -817,5 +817,28 @@ mod tests {
         let prewarmed = AudioBufferPool::new();
         assert_eq!(prewarmed.in_flight_count(), 0);
         set_allow_pool_expansion(true);
+
+        // Regression: `get_stereo_audio_buffer_from_planar` must reserve at least
+        // `requested_samples` when an undersized buffer is recycled on an expanding pool,
+        // and `warm_audio` on a compact pool must grow capacity when called with a larger count.
+        let mut growing = AudioBufferPool::empty_compact();
+        growing.warm_audio(4, 256);
+        assert_eq!(growing.audio_buckets[idx256].capacity(), 4);
+        growing.warm_audio(6, 256);
+        assert_eq!(growing.audio_buckets[idx256].capacity(), 6);
+        assert_eq!(growing.audio_buckets[idx256].len(), 6);
+
+        let mut expanding = AudioBufferPool::empty_compact();
+        expanding.set_expansion_policy(true);
+        expanding.audio_buckets[idx256].push(Vec::with_capacity(6));
+        let left = [0.5_f32; 8];
+        let right = [-0.5_f32; 8];
+        // Popping an empty bucket or undersized emergency scratch must never panic.
+        expanding.emergency_scratch.push(Vec::with_capacity(10));
+        expanding.audio_buckets[idx256].clear();
+        let out = expanding.get_stereo_audio_buffer_from_planar(&left, &right);
+        assert_eq!(out.as_raw().len(), 16);
+        assert_eq!(out.as_raw()[0], 0.5);
+        assert_eq!(out.as_raw()[15], -0.5);
     }
 }

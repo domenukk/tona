@@ -438,9 +438,9 @@ impl AudioBufferPool {
             return;
         }
         if allow_alloc {
-            let missing_slots = reserve_target.saturating_sub(local[idx].capacity());
-            if missing_slots > 0 {
-                local[idx].reserve_exact(missing_slots);
+            let additional = reserve_target.saturating_sub(local[idx].len());
+            if reserve_target > local[idx].capacity() {
+                local[idx].reserve_exact(additional);
             }
             ensure_global_bucket(global, idx);
         } else if local[idx..].iter().all(|b| b.len() >= b.capacity()) {
@@ -456,8 +456,8 @@ impl AudioBufferPool {
                     local_limit
                 };
                 if allow_alloc && local[dst_idx].capacity() < dst_reserve {
-                    let missing = dst_reserve.saturating_sub(local[dst_idx].capacity());
-                    local[dst_idx].reserve_exact(missing);
+                    let additional = dst_reserve.saturating_sub(local[dst_idx].len());
+                    local[dst_idx].reserve_exact(additional);
                 }
                 if local[dst_idx].len() < local[dst_idx].capacity()
                     && local[dst_idx].len() < local_limit
@@ -693,12 +693,27 @@ impl AudioBufferPool {
         } else {
             frames
         };
-        if clamped_frames > 0 && vec.capacity() < clamped_frames * STEREO_CHANNELS {
-            vec.reserve_exact(clamped_frames * STEREO_CHANNELS - vec.capacity());
+        let requested_samples = clamped_frames * STEREO_CHANNELS;
+        if requested_samples > vec.capacity() {
+            // `vec.clear()` ran above so `vec.len() == 0`; `reserve_exact(n)` guarantees
+            // `capacity >= len + n`, so pass `requested_samples` directly.
+            vec.reserve_exact(requested_samples);
         }
-        for (&sample_l, &sample_r) in left[..clamped_frames].iter().zip(&right[..clamped_frames]) {
-            vec.push(sample_l);
-            vec.push(sample_r);
+        // Only write within already-reserved capacity; eliminates per-sample `grow_one` checks.
+        let spare = &mut vec.spare_capacity_mut()[..requested_samples];
+        for (pair, (&sample_l, &sample_r)) in spare
+            .as_chunks_mut::<STEREO_CHANNELS>()
+            .0
+            .iter_mut()
+            .zip(left[..clamped_frames].iter().zip(&right[..clamped_frames]))
+        {
+            pair[0].write(sample_l);
+            pair[1].write(sample_r);
+        }
+        // SAFETY: `spare` is `requested_samples <= vec.capacity()` long, `vec` was cleared
+        // above, and every element of `spare` (two per chunk) was written once in the loop.
+        unsafe {
+            vec.set_len(requested_samples);
         }
         crate::graph::AudioBuffer::from_pooled(PooledBuffer::new(vec), STEREO_CHANNELS)
     }

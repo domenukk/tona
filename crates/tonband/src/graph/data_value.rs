@@ -492,9 +492,11 @@ impl DataBatch {
         v.push(value);
     }
 
-    /// Clears the batch and returns all buffers to the pool.
+    /// Clears the batch and returns all buffers to the pool in a single pass.
+    #[inline]
     pub fn clear(&mut self, pool: &mut AudioBufferPool) {
-        for val in self.0.as_vec_mut().drain(..) {
+        let vec = self.0.as_vec_mut();
+        while let Some(val) = vec.pop() {
             val.recycle(pool);
         }
     }
