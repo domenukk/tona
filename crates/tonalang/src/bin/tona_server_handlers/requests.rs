@@ -833,7 +833,10 @@ pub fn check_bridge_command_track_locks(
                 let mut targets =
                     tonalang::ffi_studio_state::domain_events::DomainEventTrackTargets::default();
                 other.collect_track_lock_targets(&mut targets);
-                if targets.seq_indices.is_empty() && targets.pattern_indices.is_empty() {
+                if targets.seq_indices.is_empty()
+                    && targets.pattern_indices.is_empty()
+                    && targets.record_midi_target.is_none()
+                {
                     collab_manager.check_bridge_tracks_locked(
                         &slot.session_id,
                         caller_peer_id,
@@ -842,17 +845,59 @@ pub fn check_bridge_command_track_locks(
                         targets.updating_only_role_lock,
                     )?;
                 } else {
-                    let lens = tonalang::lens::extract_document_lens(&cur_main);
                     let mut owned: Vec<String> =
                         targets.track_ids.iter().map(|s| String::from(*s)).collect();
-                    for idx in targets.seq_indices {
-                        if let Some(seq) = lens.melodic_sequences.get(idx) {
-                            owned.push(seq.instrument_id.clone());
+                    if !targets.seq_indices.is_empty() || targets.record_midi_target.is_some() {
+                        let lens = tonalang::lens::extract_document_lens_arc(&cur_main);
+                        for idx in targets.seq_indices {
+                            if let Some(seq) = lens.melodic_sequences.get(idx) {
+                                owned.push(seq.instrument_id.clone());
+                            }
+                        }
+                        if let Some(rec) = targets.record_midi_target {
+                            if let Some(idx) = rec.seq_index
+                                && let Some(seq) = lens.melodic_sequences.get(idx)
+                            {
+                                owned.push(seq.instrument_id.clone());
+                            } else if let Some(tid) =
+                                rec.track_id.map(str::trim).filter(|s| !s.is_empty())
+                            {
+                                let resolved =
+                                    tonalang::ffi_clip_derivation::resolve_script_track_ident(
+                                        tid, &lens,
+                                    );
+                                owned.push(String::from(tid));
+                                if let Some(seq) = lens.melodic_sequences.iter().find(|s| {
+                                    s.instrument_id.eq_ignore_ascii_case(&resolved)
+                                        || s.instrument_id.eq_ignore_ascii_case(tid)
+                                }) {
+                                    owned.push(seq.instrument_id.clone());
+                                } else if let Some(first) = lens.melodic_sequences.first() {
+                                    owned.push(first.instrument_id.clone());
+                                }
+                            } else if let Some(first) = lens.melodic_sequences.first() {
+                                owned.push(first.instrument_id.clone());
+                            }
                         }
                     }
-                    for idx in targets.pattern_indices {
-                        if let Some(pat) = lens.drum_patterns.get(idx) {
-                            owned.push(pat.instrument_id.clone());
+                    if !targets.pattern_indices.is_empty() {
+                        match tonalang::lexer::Lexer::new(&cur_main).tokenize() {
+                            Ok(tokens) => {
+                                let patterns = tonalang::lens::drums::extract_drum_patterns(
+                                    &cur_main, &tokens,
+                                );
+                                for idx in targets.pattern_indices {
+                                    if let Some(pat) = patterns.get(idx) {
+                                        owned.push(pat.instrument_id.clone());
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                tracing::debug!(
+                                    error = %err,
+                                    "Skipping drum-pattern lock lookup for unlexable source (mutator will reject)"
+                                );
+                            }
                         }
                     }
                     let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
@@ -920,5 +965,128 @@ pad = PolySynth()
         assert!(AGENT_CONFIG_REQUIRED_GUIDANCE.contains("TONA_LLM_ENDPOINT"));
         assert!(AGENT_CONFIG_REQUIRED_GUIDANCE.contains("OPENAI_BASE_URL"));
         assert!(!AGENT_CONFIG_REQUIRED_GUIDANCE.contains("/home/"));
+    }
+
+    #[test]
+    fn record_polyphonic_midi_notes_and_drum_pattern_lock_checks() {
+        use tonalang::{
+            collab::{CollabSessionManager, SessionRole},
+            ffi::StudioBridgeRequest,
+            server_hardening::SessionInstanceRegistry,
+        };
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let collab = CollabSessionManager::with_storage(dir.path()).expect("collab storage");
+        let registry = SessionInstanceRegistry::new(dir.path().to_path_buf(), collab.clone());
+        let sid = "seqlock01";
+        let src = r#"bpm: 120
+// role_lock: bass @alice
+// role_lock: kick @alice
+bass = Saw()
+lead = Sine()
+kick = Drum(#kick)
+hat = Drum(#hat_closed)
+#main 1bar {
+    bass [C2 _ G2 _]
+    lead [E4 _ _ _]
+    kick [x _ _ _]
+    hat [_ x _ x]
+}
+"#;
+        let _seed = collab
+            .create_or_get_session(Some(sid), Some("Seq Lock"), Some(src))
+            .expect("seed");
+        let slot = registry.get_or_create_slot(Some(sid)).expect("slot");
+
+        let check = |json: &str, peer: &str| {
+            let cmd: StudioBridgeRequest = serde_json::from_str(json).expect("parse cmd");
+            super::check_bridge_command_track_locks(
+                &cmd,
+                &slot,
+                &collab,
+                Some(peer),
+                Some(SessionRole::Producer),
+            )
+        };
+        let note = r#"{"midi":60,"start_beat":0.0,"duration_beats":0.5,"velocity":0.8}"#;
+
+        // `RecordPolyphonicMidiNotes`: prefers `seq_index`, falls back to index 0 (locked `bass`).
+        assert!(
+            check(
+                &format!(
+                    r#"{{"cmd":"dispatch_studio_event","event":{{"event_kind":"record_polyphonic_midi_notes","seq_index":0,"notes":[{note}]}}}}"#
+                ),
+                "@bob",
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &format!(
+                    r#"{{"cmd":"dispatch_studio_event","event":{{"event_kind":"record_polyphonic_midi_notes","seq_index":0,"track_id":"lead","notes":[{note}]}}}}"#
+                ),
+                "@bob",
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &format!(
+                    r#"{{"cmd":"dispatch_studio_event","event":{{"event_kind":"record_polyphonic_midi_notes","notes":[{note}]}}}}"#
+                ),
+                "@bob",
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &format!(
+                    r#"{{"cmd":"dispatch_studio_event","event":{{"event_kind":"record_polyphonic_midi_notes","track_id":"missing","notes":[{note}]}}}}"#
+                ),
+                "@bob",
+            )
+            .is_err()
+        );
+        assert!(
+            check(
+                &format!(
+                    r#"{{"cmd":"dispatch_studio_event","event":{{"event_kind":"record_polyphonic_midi_notes","seq_index":1,"notes":[{note}]}}}}"#
+                ),
+                "@bob",
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                &format!(
+                    r#"{{"cmd":"dispatch_studio_event","event":{{"event_kind":"record_polyphonic_midi_notes","track_id":"lead","notes":[{note}]}}}}"#
+                ),
+                "@bob",
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"record_polyphonic_midi_notes","seq_index":0,"notes":[]}}"#,
+                "@bob",
+            )
+            .is_ok()
+        );
+        assert!(
+            check(
+                &format!(
+                    r#"{{"cmd":"dispatch_studio_event","event":{{"event_kind":"record_polyphonic_midi_notes","seq_index":0,"notes":[{note}]}}}}"#
+                ),
+                "@alice",
+            )
+            .is_ok()
+        );
+
+        // `SetExtendedDrumStep`: resolved directly via `extract_drum_patterns`.
+        let kick_step = r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"set_extended_drum_step","pattern_index":0,"step_index":0,"state":"hit"}}"#;
+        let hat_step = r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"set_extended_drum_step","pattern_index":1,"step_index":0,"state":"hit"}}"#;
+        assert!(check(kick_step, "@bob").is_err());
+        assert!(check(hat_step, "@bob").is_ok());
+        assert!(check(kick_step, "@alice").is_ok());
     }
 }

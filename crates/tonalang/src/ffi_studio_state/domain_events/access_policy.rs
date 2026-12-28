@@ -8,12 +8,21 @@ use alloc::vec::Vec;
 
 use super::StudioDomainEvent;
 
+/// Sequence target specification for [`StudioDomainEvent::RecordPolyphonicMidiNotes`],
+/// mirroring `resolve_target_seq_index` in `live_and_sequencer.rs`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecordMidiSeqTarget<'a> {
+    pub seq_index: Option<usize>,
+    pub track_id: Option<&'a str>,
+}
+
 /// Track, melodic-sequence, and drum-pattern targets mutated by a [`StudioDomainEvent`].
 #[derive(Debug, Default)]
 pub struct DomainEventTrackTargets<'a> {
     pub track_ids: Vec<&'a str>,
     pub seq_indices: Vec<usize>,
     pub pattern_indices: Vec<usize>,
+    pub record_midi_target: Option<RecordMidiSeqTarget<'a>>,
     pub updating_only_role_lock: bool,
 }
 
@@ -609,7 +618,14 @@ impl StudioDomainEvent {
                 targets.push_track_opt(p.track_name.as_deref());
             }
             Self::ApplyCompletionItem(p) => targets.push_track_opt(p.relative_path.as_deref()),
-            Self::RecordPolyphonicMidiNotes(p) => targets.push_track_opt(p.track_id.as_deref()),
+            Self::RecordPolyphonicMidiNotes(p) => {
+                if !p.notes.is_empty() {
+                    targets.record_midi_target = Some(RecordMidiSeqTarget {
+                        seq_index: p.seq_index,
+                        track_id: p.track_id.as_deref(),
+                    });
+                }
+            }
             Self::SetSamplerBounds(p) => targets.push_track(&p.instrument_id),
             Self::SpawnSampleChop(p) => targets.push_track(&p.instrument_id),
             Self::ReplaceSampleChopSteps(p) => targets.push_track(&p.instrument_id),

@@ -907,7 +907,7 @@ lead = PolySynth(cutoff: 1000hz)
         };
         let sid = "auditroom01";
         let initial_code = r#"bpm: 120
-// role_lock: bass = @alice
+// role_lock: bass @alice
 bass = Saw()
 lead = Sine()
 "#;
@@ -952,7 +952,7 @@ lead = Sine()
         let mut bob_disabled = HeaderMap::new();
         bob_disabled.insert("X-Tona-Peer-Id", "@bob".parse().expect("hdr"));
         bob_disabled.insert("X-Tona-Agent-Room-Policy", "disabled".parse().expect("hdr"));
-        let edit_agent = r#"{"cmd":"run_co_producer_agent","prompt":"hi","source":"bpm: 128\n// role_lock: bass = @alice\nbass = Saw()\nlead = Sine()\n"}"#;
+        let edit_agent = r#"{"cmd":"run_co_producer_agent","prompt":"hi","source":"bpm: 128\n// role_lock: bass @alice\nbass = Saw()\nlead = Sine()\n"}"#;
         let resp_edit = super::handle_tona_command(
             &bob_disabled,
             &format!("session_id={sid}"),
