@@ -224,6 +224,12 @@ jobs:
             pkg-config \
             libasound2-dev \
             libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
             libvulkan1 \
             libvulkan-dev \
             mesa-vulkan-drivers \
@@ -245,9 +251,10 @@ jobs:
 
       - name: Run tests (tonalang)
         run: |
+          cargo build -j 4 -p tonarack --lib
           cargo test -j 4 -p tonalang --lib --bins -- --test-threads=2
           python3 scripts/run_tonalang_tests_batched.py --package tonalang --batch-size 25 --jobs 4 --test-threads 2
-          cargo clean -p tonalang
+          cargo clean -p tonalang -p tonarack
           df -h /
 
   test-tonband-and-aot:
@@ -733,6 +740,10 @@ jobs:
     name: Windows FFI & Flutter
     runs-on: windows-latest
     timeout-minutes: 120
+    env:
+      TONA_VIDEO_BACKEND: wgpu
+      WGPU_BACKEND: dx12
+      WGPU_DEBUG: "1"
     defaults:
       run:
         shell: bash
@@ -770,7 +781,14 @@ jobs:
         run: |
           cargo test -j 4 -p tona-studio-native --lib --test native_push_test --test m37_1b_persistence_error_and_ui_session_test -- --test-threads=2
           cargo test -j 4 -p tona-studio-native --test m37_2_whole_repo_artifact_freshness_test guards_reject_synthetic_custom_section_byte_drift_and_stale_mtime -- --test-threads=2
-          cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture
+          if ! cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture; then
+            echo "=== DX12+WGPU_DEBUG=1 failed; probing alternate wgpu configurations ==="
+            for cfg in "WGPU_BACKEND=dx12 WGPU_DEBUG=0 WGPU_DX12_COMPILER=dxc" "WGPU_BACKEND=gl WGPU_DEBUG=0" "WGPU_BACKEND=vulkan WGPU_DEBUG=0"; do
+              echo "--- Probe: $cfg ---"
+              env $cfg cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture && echo "PROBE_OK: $cfg" || echo "PROBE_FAIL ($?): $cfg"
+            done
+            exit 1
+          fi
           cargo clean -p tona-studio-native -p tonalang
           mkdir -p target/debug
           cp target/ffi_dlls/*.dll target/debug/

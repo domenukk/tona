@@ -45,6 +45,7 @@ fn test_render_video_stage_frame_and_export_video_via_ffi() {
     );
 
     // 1. Test RenderVideoStageFrame (Live GPU Viewport)
+    eprintln!("[video_stage_ffi_test] stage 1: RenderVideoStageFrame");
     let frame_resp = instance.execute_command(StudioBridgeRequest::RenderVideoStageFrame {
         width: Some(160),
         height: Some(90),
@@ -78,6 +79,7 @@ fn test_render_video_stage_frame_and_export_video_via_ffi() {
     }
 
     // 2. Test ExportVideo with GIF format
+    eprintln!("[video_stage_ffi_test] stage 2: ExportVideo (gif)");
     let gif_export_resp = instance.execute_command(StudioBridgeRequest::ExportVideo {
         format: Some(String::from("gif")),
         width: Some(128),
@@ -115,6 +117,7 @@ fn test_render_video_stage_frame_and_export_video_via_ffi() {
     }
 
     // 3. Test ExportVideo with MP4 format
+    eprintln!("[video_stage_ffi_test] stage 3: ExportVideo (mp4)");
     let mp4_export_resp = instance.execute_command(StudioBridgeRequest::ExportVideo {
         format: Some(String::from("mp4")),
         width: Some(160),
