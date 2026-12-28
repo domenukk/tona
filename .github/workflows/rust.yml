@@ -618,6 +618,18 @@ jobs:
           npm ci
           npm run build:wasm:fast
 
+      - name: Install ffmpeg on Windows
+        if: matrix.os == 'windows-latest'
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            choco install ffmpeg -y --no-progress
+            if ! command -v ffmpeg >/dev/null && [ -x /c/ProgramData/chocolatey/bin/ffmpeg.exe ]; then
+              export PATH="$PATH:/c/ProgramData/chocolatey/bin"
+              echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
+            fi
+          fi
+          ffmpeg -version
+
       - name: Set up Flutter on Windows
         if: matrix.os == 'windows-latest'
         uses: subosito/flutter-action@v2
