@@ -753,15 +753,15 @@ jobs:
       - name: Add Windows SDK DXC (dxcompiler.dll) to PATH
         run: |
           dxc_dir=""
-          for candidate in $(ls -d "/c/Program Files (x86)/Windows Kits/10/bin/"*/x64 2>/dev/null | sort -V -r); do
+          while IFS= read -r candidate; do
             if [ -f "$candidate/dxcompiler.dll" ] && [ -f "$candidate/dxil.dll" ]; then
               dxc_dir="$candidate"
               break
             fi
-          done
+          done < <(find "/c/Program Files (x86)/Windows Kits/10/bin" -maxdepth 2 -type d -name x64 2>/dev/null | sort -V -r)
           if [ -z "$dxc_dir" ]; then
             echo "ERROR: could not find Windows Kits dxcompiler.dll + dxil.dll"
-            ls -la "/c/Program Files (x86)/Windows Kits/10/bin/" || true
+            find "/c/Program Files (x86)/Windows Kits/10/bin" -maxdepth 3 -name 'dx*.dll' 2>/dev/null || true
             exit 1
           fi
           win_dxc_dir=$(cygpath -w "$dxc_dir")
