@@ -39,23 +39,37 @@ def discover_integration_tests(package: str) -> list[str]:
     raise RuntimeError(f"Package {package!r} not found in cargo metadata")
 
 
-def prune_test_binaries(deps_dir: Path, target_names: list[str]) -> tuple[int, int]:
-    if not deps_dir.is_dir():
-        return (0, 0)
+def prune_test_binaries(
+    target_dir: Path, package: str, target_names: list[str]
+) -> tuple[int, int]:
+    """Remove compiled integration test executables across both legacy Cargo (`deps/`)
+    and Cargo 1.100+ (`build/<package>/<hash>/out/`) artifact layouts."""
     prefixes = tuple(f"{name.replace('-', '_')}-" for name in target_names)
+    candidate_dirs: list[Path] = []
+    deps_dir = target_dir / "debug" / "deps"
+    if deps_dir.is_dir():
+        candidate_dirs.append(deps_dir)
+    pkg_build_dir = target_dir / "debug" / "build" / package
+    if pkg_build_dir.is_dir():
+        for hash_dir in pkg_build_dir.iterdir():
+            out_dir = hash_dir / "out"
+            if out_dir.is_dir():
+                candidate_dirs.append(out_dir)
+
     removed_files = 0
     reclaimed_bytes = 0
-    for entry in deps_dir.iterdir():
-        if not entry.is_file():
-            continue
-        if entry.suffix in KEEP_SUFFIXES:
-            continue
-        if not entry.name.startswith(prefixes):
-            continue
-        size = entry.stat().st_size
-        entry.unlink()
-        removed_files += 1
-        reclaimed_bytes += size
+    for directory in candidate_dirs:
+        for entry in directory.iterdir():
+            if not entry.is_file():
+                continue
+            if entry.suffix in KEEP_SUFFIXES:
+                continue
+            if not entry.name.startswith(prefixes):
+                continue
+            size = entry.stat().st_size
+            entry.unlink()
+            removed_files += 1
+            reclaimed_bytes += size
     return (removed_files, reclaimed_bytes)
 
 
@@ -77,7 +91,7 @@ def run_batches(
         return 0
 
     total_batches = (len(tests) + batch_size - 1) // batch_size
-    deps_dir = Path("target") / "debug" / "deps"
+    target_dir = Path("target")
     print(
         f"Running {len(tests)} integration test targets for {package} in "
         f"{total_batches} batches of up to {batch_size} "
@@ -103,7 +117,7 @@ def run_batches(
             continue
 
         subprocess.run(cmd, check=True)
-        removed, reclaimed = prune_test_binaries(deps_dir, batch)
+        removed, reclaimed = prune_test_binaries(target_dir, package, batch)
         print(
             f"Batch {batch_num}/{total_batches} passed; pruned {removed} files "
             f"({reclaimed / (1024.0 ** 2):.1f} MiB), free disk: "
