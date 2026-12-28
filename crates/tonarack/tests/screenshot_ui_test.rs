@@ -681,7 +681,7 @@ fn drive_video_frame_step(
                 });
                 let invalid_port = invalid_cand.as_ref().map(|(k, _)| k.clone());
                 let invalid_screen =
-                    invalid_cand.map_or(start_screen + Vec2::new(120.0, -80.0), |(_, s)| s);
+                    invalid_cand.map_or_else(|| start_screen + Vec2::new(120.0, -80.0), |(_, s)| s);
 
                 let src_entity = queries
                     .port_query
