@@ -22,7 +22,6 @@ fn test_adaptive_parallelism_execution() {
     app.add_plugins(bevy::diagnostic::DiagnosticsPlugin);
     app.add_plugins(bevy::log::LogPlugin::default());
     app.add_plugins(bevy::asset::AssetPlugin::default());
-    app.add_plugins(bevy::audio::AudioPlugin::default());
 
     // Core Tona Plugins
     app.add_plugins(tonarack::audio::graph::AudioGraphPlugin);

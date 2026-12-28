@@ -765,7 +765,7 @@ pub fn export_stems_system(
             .map(|n| n.uuid)
             .collect();
         let track_count =
-            sequencer_state.map_or_else(|| source_nodes.len(), |s| s.sequencer_data.tracks.len());
+            sequencer_state.map_or(source_nodes.len(), |s| s.sequencer_data.tracks.len());
         if track_count == 0 {
             warn!("No tracks or source nodes available for stem export");
             set_status_toast(

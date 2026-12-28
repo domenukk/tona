@@ -448,10 +448,6 @@ fn add_headless_plugins(app: &mut App) {
         file_path: resolve_asset_dir(),
         ..default()
     });
-    #[cfg(not(target_arch = "wasm32"))]
-    if std::env::var("TONARACK_NO_CPAL").is_err() {
-        app.add_plugins(bevy::audio::AudioPlugin::default());
-    }
     app.add_plugins(bevy::input::InputPlugin);
     app.init_asset::<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>();
     #[cfg(not(target_arch = "wasm32"))]
@@ -545,9 +541,7 @@ fn add_default_window_plugins(app: &mut App) {
 
     let plugins = DefaultPlugins.build();
     #[cfg(not(target_arch = "wasm32"))]
-    let plugins = plugins
-        .disable::<bevy::pbr::PbrPlugin>()
-        .disable::<bevy::audio::AudioPlugin>();
+    let plugins = plugins.disable::<bevy::pbr::PbrPlugin>();
     #[cfg(target_os = "android")]
     let plugins = plugins.disable::<bevy::gilrs::GilrsPlugin>();
 

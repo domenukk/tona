@@ -34,7 +34,6 @@ fn test_cable_moves_with_world_pan() {
             .disable::<bevy::render::RenderPlugin>()
             .disable::<bevy::ui::UiPlugin>() // Disable UiPlugin here, add manually later
             .disable::<bevy::text::TextPlugin>()
-            .disable::<bevy::audio::AudioPlugin>()
             .disable::<bevy::gilrs::GilrsPlugin>()
             .set(WindowPlugin {
                 primary_window: Some(Window {

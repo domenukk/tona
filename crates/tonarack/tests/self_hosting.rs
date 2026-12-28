@@ -198,7 +198,6 @@ fn build_headless_bevy_app() -> App {
         ..default()
     });
     app.add_plugins(bevy::asset::AssetPlugin::default());
-    app.add_plugins(bevy::audio::AudioPlugin::default());
     app.add_plugins(bevy::input::InputPlugin);
     app.init_asset::<bevy::render::mesh::skinning::SkinnedMeshInverseBindposes>();
     app.add_plugins(bevy::gizmos::GizmoPlugin);

@@ -213,8 +213,8 @@ impl DiskWriterWorker {
             } else {
                 DISK_WRITER_CHUNK_SAMPLES
             };
-            let processed = if want > 0 {
-                match consumer.read_chunk(want) {
+            let processed = want > 0
+                && match consumer.read_chunk(want) {
                     Ok(chunk) => {
                         let (s1, s2) = chunk.as_slices();
 
@@ -242,10 +242,7 @@ impl DiskWriterWorker {
                         true
                     }
                     Err(rtrb::chunks::ChunkError::TooFewSlots(_)) => false,
-                }
-            } else {
-                false
-            };
+                };
 
             if consumer.is_abandoned() && !processed && consumer.slots() == 0 {
                 break;
