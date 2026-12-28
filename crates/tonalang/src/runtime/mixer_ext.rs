@@ -20,7 +20,8 @@ use super::AudioRuntime;
 use crate::{
     audio_engine_bridge::resolve_canonical_module,
     evaluator::routing_graph::is_generator_module,
-    lens::mix::{TrackMixExtensions, extract_track_mix_extensions},
+    lens::{devices::extract_track_device_chain_with_tokens, mix::extract_all_mix_meta_flags},
+    lexer::Lexer,
     types::{
         AudioConnection, AudioNodeConfig, CompiledGraph,
         constants::{
@@ -415,6 +416,45 @@ fn find_pre_strip_source(graph: &CompiledGraph, track_name: &str) -> String {
     current
 }
 
+fn extract_track_stereo_width_from_tokens(
+    source: &str,
+    tokens: &[crate::types::Token],
+    track_name: &str,
+) -> Option<f32> {
+    let chain = match extract_track_device_chain_with_tokens(source, tokens, track_name) {
+        Ok(c) => c,
+        Err(err) => {
+            tracing::trace!(track = track_name, error = %err, "No device chain for track stereo width");
+            return None;
+        }
+    };
+    let w_dev = chain
+        .devices
+        .iter()
+        .find(|d| d.method_name.eq_ignore_ascii_case("width"))?;
+    let val_str = w_dev.args_text.trim().split(',').find_map(|part| {
+        let p = part.trim();
+        if let Some((_, rhs)) = p.split_once(':') {
+            p.trim_start().starts_with("width").then(|| rhs.trim())
+        } else if !p.is_empty() {
+            Some(p)
+        } else {
+            None
+        }
+    })?;
+    match val_str.parse::<f64>() {
+        Ok(parsed) if parsed.is_finite() => {
+            let clamped = (parsed as f32).clamp(MIN_STEREO_WIDTH, MAX_STEREO_WIDTH);
+            ((clamped - DEFAULT_STEREO_WIDTH).abs() > WIDTH_UNITY_EPSILON).then_some(clamped)
+        }
+        Ok(_) => None,
+        Err(err) => {
+            tracing::trace!(track = track_name, error = %err, "Non-numeric width arg");
+            None
+        }
+    }
+}
+
 /// Annotates candidate track nodes in `graph` with `// @mix` polarity (`invert_phase=true`),
 /// stereo width (`width=<0..2>`), and pre-fader send (`pre_fader:<bus>=true`) metadata during
 /// `tonalang::compile` (`M40.2`).
@@ -422,9 +462,27 @@ fn find_pre_strip_source(graph: &CompiledGraph, track_name: &str) -> String {
 /// Topology rewiring is deferred until [`AudioRuntime::load_graph`] or native `cpal` sync so Web
 /// `AudioWorklet` (`tonband_wasm::mixer_dsp_ext`) never double-inverts.
 pub fn annotate_graph_with_source_mix_extensions(graph: &mut CompiledGraph, source: &str) {
-    if !source.contains("// @mix ") {
+    let mix_meta = extract_all_mix_meta_flags(source);
+    if mix_meta.is_empty() {
         return;
     }
+    let has_width_call = source
+        .as_bytes()
+        .windows(5)
+        .any(|w| w.eq_ignore_ascii_case(b"width"));
+    let width_tokens = if has_width_call {
+        let mut lexer = Lexer::new(source);
+        match lexer.tokenize() {
+            Ok(tokens) => Some(tokens),
+            Err(err) => {
+                tracing::trace!(error = %err, "Failed lexing source for stereo width");
+                None
+            }
+        }
+    } else {
+        None
+    };
+
     let mut track_names: Vec<String> = graph
         .nodes
         .iter()
@@ -434,18 +492,18 @@ pub fn annotate_graph_with_source_mix_extensions(graph: &mut CompiledGraph, sour
     track_names.sort_unstable();
 
     for track_name in track_names {
-        let ext: TrackMixExtensions = extract_track_mix_extensions(source, &track_name);
-        let non_unity_width = ext.stereo_width.and_then(|w| {
-            let clamped = (w as f32).clamp(MIN_STEREO_WIDTH, MAX_STEREO_WIDTH);
-            ((clamped - DEFAULT_STEREO_WIDTH).abs() > WIDTH_UNITY_EPSILON).then_some(clamped)
-        });
-        if !ext.phase_inverted && non_unity_width.is_none() && ext.pre_fader_sends.is_empty() {
+        let phase_inverted = mix_meta.is_phase_inverted(&track_name);
+        let pre_fader_sends = mix_meta.pre_fader_sends(&track_name);
+        let non_unity_width = width_tokens
+            .as_deref()
+            .and_then(|toks| extract_track_stereo_width_from_tokens(source, toks, &track_name));
+        if !phase_inverted && non_unity_width.is_none() && pre_fader_sends.is_empty() {
             continue;
         }
         let Some(cfg) = graph.nodes.get_mut(&track_name) else {
             continue;
         };
-        if ext.phase_inverted {
+        if phase_inverted {
             cfg.params.insert(
                 String::from(META_MIX_INVERT_PHASE),
                 serde_json::Value::Bool(true),
@@ -461,12 +519,12 @@ pub fn annotate_graph_with_source_mix_extensions(graph: &mut CompiledGraph, sour
         } else {
             cfg.params.remove(META_MIX_STEREO_WIDTH);
         }
-        if ext.pre_fader_sends.is_empty() {
+        if pre_fader_sends.is_empty() {
             cfg.params.remove(META_MIX_PRE_FADER_SENDS);
         } else {
-            let arr: Vec<serde_json::Value> = ext
-                .pre_fader_sends
-                .into_iter()
+            let arr: Vec<serde_json::Value> = pre_fader_sends
+                .iter()
+                .cloned()
                 .map(serde_json::Value::String)
                 .collect();
             cfg.params.insert(

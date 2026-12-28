@@ -459,6 +459,9 @@ fn render_cell_follow_directive(spec: &CellFollowActionSpec) -> String {
 #[must_use]
 pub fn extract_cell_follow_actions_from_source(source: &str) -> Vec<CellFollowActionSpec> {
     let mut out: Vec<CellFollowActionSpec> = Vec::new();
+    if !source.contains(CELL_FOLLOW_DIRECTIVE_PREFIX) {
+        return out;
+    }
     for line in source.lines() {
         let trimmed = line.trim();
         let Some(rest) = trimmed.strip_prefix(CELL_FOLLOW_DIRECTIVE_PREFIX) else {

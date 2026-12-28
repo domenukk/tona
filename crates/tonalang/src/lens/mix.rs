@@ -9,6 +9,11 @@ use alloc::{
     vec::Vec,
 };
 
+use super::mix_meta::upsert_mix_meta_line;
+pub use super::mix_meta::{
+    MIX_META_PREFIX, MixMetaTable, TrackMixMetaFlags, extract_all_mix_meta_flags,
+    extract_track_mix_meta_flags,
+};
 use crate::{
     ast::{MixProp, MixRow, MixSend},
     lens::TonaDocumentLens,
@@ -846,8 +851,6 @@ pub struct TrackMixExtensions {
     pub pre_fader_sends: Vec<String>,
 }
 
-const MIX_META_PREFIX: &str = "// @mix ";
-
 /// Lists all canonical `<bus> = Bus(member1, member2, ...)` (and scoped-kit) declarations in `source`.
 #[must_use]
 pub fn list_declared_buses_in_source(source: &str) -> Vec<(String, Vec<String>)> {
@@ -976,75 +979,10 @@ pub fn extract_track_mix_extensions(source: &str, track_id: &str) -> TrackMixExt
         }
     }
 
-    for line in source.lines() {
-        let trimmed = line.trim();
-        let Some(rest) = trimmed.strip_prefix(MIX_META_PREFIX) else {
-            continue;
-        };
-        let mut parts = rest.split_whitespace();
-        let Some(row_track) = parts.next() else {
-            continue;
-        };
-        if !row_track.eq_ignore_ascii_case(clean) {
-            continue;
-        }
-        for token in parts {
-            if let Some(flag) = token.strip_prefix("invert_phase=") {
-                ext.phase_inverted = flag.eq_ignore_ascii_case("true") || flag == "1";
-            } else if let Some(bus_and_flag) = token.strip_prefix("pre_fader:")
-                && let Some((bus, flag)) = bus_and_flag.split_once('=')
-            {
-                let is_pre = flag.eq_ignore_ascii_case("true") || flag == "1";
-                if is_pre
-                    && !ext
-                        .pre_fader_sends
-                        .iter()
-                        .any(|b| b.eq_ignore_ascii_case(bus))
-                {
-                    ext.pre_fader_sends.push(String::from(bus));
-                }
-            }
-        }
-    }
+    let meta = extract_track_mix_meta_flags(source, clean);
+    ext.phase_inverted = meta.phase_inverted;
+    ext.pre_fader_sends = meta.pre_fader_sends;
     ext
-}
-
-fn upsert_mix_meta_line(source: &str, track_id: &str, ext: &TrackMixExtensions) -> String {
-    let clean = track_id.trim();
-    let mut tokens = Vec::new();
-    if ext.phase_inverted {
-        tokens.push(String::from("invert_phase=true"));
-    }
-    for bus in &ext.pre_fader_sends {
-        tokens.push(format!("pre_fader:{bus}=true"));
-    }
-
-    let mut out_lines: Vec<String> = Vec::new();
-    let mut replaced = false;
-    for line in source.lines() {
-        let trimmed = line.trim();
-        if let Some(rest) = trimmed.strip_prefix(MIX_META_PREFIX)
-            && rest
-                .split_whitespace()
-                .next()
-                .is_some_and(|t| t.eq_ignore_ascii_case(clean))
-        {
-            if !tokens.is_empty() && !replaced {
-                out_lines.push(format!("{MIX_META_PREFIX}{clean} {}", tokens.join(" ")));
-                replaced = true;
-            }
-            continue;
-        }
-        out_lines.push(String::from(line));
-    }
-    if !tokens.is_empty() && !replaced {
-        out_lines.push(format!("{MIX_META_PREFIX}{clean} {}", tokens.join(" ")));
-    }
-    let mut joined = out_lines.join("\n");
-    if !joined.ends_with('\n') {
-        joined.push('\n');
-    }
-    joined
 }
 
 /// Persists per-track phase inversion (`Ø`) in `source` while preserving canonical `.tona` compilation.
@@ -1060,9 +998,9 @@ pub fn set_track_phase_invert_in_source(
     if clean.is_empty() {
         return Err(String::from("Track identifier must not be empty"));
     }
-    let mut ext = extract_track_mix_extensions(source, clean);
-    ext.phase_inverted = inverted;
-    Ok(upsert_mix_meta_line(source, clean, &ext))
+    let mut flags = extract_track_mix_meta_flags(source, clean);
+    flags.phase_inverted = inverted;
+    Ok(upsert_mix_meta_line(source, clean, &flags))
 }
 
 /// Persists per-send pre/post-fader toggle (`pre_fader`) for `(track_id, send_bus)` in `source`.
@@ -1082,11 +1020,12 @@ pub fn set_track_send_pre_fader_in_source(
             "Track and send bus identifiers must not be empty",
         ));
     }
-    let mut ext = extract_track_mix_extensions(source, clean_track);
-    ext.pre_fader_sends
+    let mut flags = extract_track_mix_meta_flags(source, clean_track);
+    flags
+        .pre_fader_sends
         .retain(|b| !b.eq_ignore_ascii_case(clean_bus));
     if pre_fader {
-        ext.pre_fader_sends.push(String::from(clean_bus));
+        flags.pre_fader_sends.push(String::from(clean_bus));
     }
-    Ok(upsert_mix_meta_line(source, clean_track, &ext))
+    Ok(upsert_mix_meta_line(source, clean_track, &flags))
 }

@@ -687,3 +687,160 @@ fn test_ml106c_precompiled_install_is_faster_than_full_load_script_on_stdlib_son
         "expected precompiled graph install ({median_pre_ns} ns) < full load_script ({median_full_ns} ns)"
     );
 }
+
+fn build_multitrack_live_reload_song(
+    track_count: usize,
+    section_count: usize,
+    extra_bar_vel: f32,
+) -> String {
+    use std::fmt::Write as _;
+    let mut s = String::with_capacity(32 * 1024);
+    writeln!(s, "bpm: 128\nroot: C3\nscale: #minor\n").expect("write header");
+    writeln!(s, "send_1 = Reverb(mix: 1.0, decay: 0.65, damping: 0.4)").expect("write send_1");
+    writeln!(s, "send_2 = Delay(time: 0.375, feedback: 0.35, mix: 1.0)").expect("write send_2");
+    for idx in 0..track_count {
+        if idx % 3 == 0 {
+            writeln!(s, "trk_{idx} = Drum(#kick, punch: 0.8).lpf(cutoff: 2.2khz)")
+                .expect("write drum");
+        } else {
+            let cutoff = 900 + (idx * 80);
+            writeln!(
+                s,
+                "trk_{idx} = PolySynth(waveform: #saw, cutoff: {cutoff}hz, sustain: 0.7, gain: 0.4).lpf(cutoff: 3.2khz).chorus(rate: 0.6hz, depth: 0.3, mix: 0.2)"
+            )
+            .expect("write synth");
+        }
+        writeln!(s, "trk_{idx} > send_1").expect("write route");
+    }
+    writeln!(s, "\nmix {{").expect("write mix open");
+    for idx in 0..track_count {
+        writeln!(s, "    trk_{idx} -6.0db send_1: -12db").expect("write mix row");
+    }
+    writeln!(s, "    master -2.0db\n}}\n").expect("write mix close");
+    for sec in 0..section_count {
+        writeln!(s, "#sec_{sec} 4bars {{").expect("write sec open");
+        for idx in 0..track_count {
+            if idx % 3 == 0 {
+                writeln!(s, "    trk_{idx} [X _ _ _  X _ _ _  X _ _ _  X _ x _]")
+                    .expect("write drum pat");
+            } else {
+                writeln!(
+                    s,
+                    "    trk_{idx} [C4 _ Eb4 _  G4 _ Bb4 _  C5 _ G4 _  Eb4 _ C4 _]@{extra_bar_vel:.2}"
+                )
+                .expect("write synth pat");
+            }
+        }
+        writeln!(s, "}}\n").expect("write sec close");
+    }
+    writeln!(s, "song {{").expect("write song open");
+    for sec in 0..section_count {
+        let bar = sec * 4 + 1;
+        writeln!(s, "    #sec_{sec} {bar}").expect("write song row");
+    }
+    writeln!(s, "}}").expect("write song close");
+    writeln!(s, "// @mix trk_0 invert_phase=true pre_fader:send_1=true").expect("write mix_meta 0");
+    writeln!(s, "// @mix trk_1 invert_phase=true").expect("write mix_meta 1");
+    s
+}
+
+#[test]
+fn test_ml106c_hot_reload_with_full_source_avoids_per_track_reparse_stall_and_preserves_mix_meta() {
+    const TRACK_COUNT: usize = 18;
+    const SECTION_COUNT: usize = 12;
+    const SAMPLES: usize = 5;
+
+    let song_a = build_multitrack_live_reload_song(TRACK_COUNT, SECTION_COUNT, 0.75);
+    let song_b = build_multitrack_live_reload_song(TRACK_COUNT, SECTION_COUNT, 0.80);
+    let json_a = compile_script_graph_json(&song_a).expect("compile song_a");
+    let json_b = compile_script_graph_json(&song_b).expect("compile song_b");
+
+    // 1. Verify hot-reload continuity + exact mix_meta parity while playing past beat 0.
+    let mut rt_pre = WasmAudioRuntime::new(SAMPLE_RATE_HZ);
+    let mut rt_ref = WasmAudioRuntime::new(SAMPLE_RATE_HZ);
+    rt_pre
+        .load_compiled_graph_quantized(&json_a, &song_a, 0.0)
+        .expect("init pre");
+    rt_ref
+        .load_script_quantized(&song_a, 0.0)
+        .expect("init ref");
+    rt_pre.set_playing(true);
+    rt_ref.set_playing(true);
+    for _ in 0..24 {
+        rt_pre.render_planar_in_place(WORKLET_QUANTUM_FRAMES);
+        rt_ref.render_planar_in_place(WORKLET_QUANTUM_FRAMES);
+    }
+    let beat_before = rt_pre.current_beat();
+    assert!(beat_before > 0.05);
+
+    rt_pre
+        .load_compiled_graph_quantized(&json_b, &song_b, 1.0)
+        .expect("hot reload pre");
+    rt_ref
+        .load_script_quantized(&song_b, 1.0)
+        .expect("hot reload ref");
+
+    assert!(
+        (rt_pre.current_beat() - beat_before).abs() < 1e-6,
+        "live quantized hot-reload must not reset playhead beat"
+    );
+    assert!(rt_pre.pending_bar_swap_beat() >= beat_before);
+    assert_eq!(
+        rt_pre.telemetry_manifest_json(),
+        rt_ref.telemetry_manifest_json()
+    );
+    for blk in 0..32 {
+        rt_pre.render_planar_in_place(WORKLET_QUANTUM_FRAMES);
+        rt_ref.render_planar_in_place(WORKLET_QUANTUM_FRAMES);
+        let (lp, rp) = read_planar_output(&rt_pre, WORKLET_QUANTUM_FRAMES);
+        let (lr, rr) = read_planar_output(&rt_ref, WORKLET_QUANTUM_FRAMES);
+        assert_f32_slices_bit_exact(&lp, &lr, &format!("multitrack hot-reload blk {blk} L"));
+        assert_f32_slices_bit_exact(&rp, &rr, &format!("multitrack hot-reload blk {blk} R"));
+    }
+
+    // 2. Verify zero-reparse scaling: installing with full multi-track `source` must stay close
+    //    to empty-source install (NOT 10x-60x slower from per-track AST re-parsing!).
+    let mut with_source_ns = Vec::with_capacity(SAMPLES);
+    let mut empty_source_ns = Vec::with_capacity(SAMPLES);
+    for _ in 0..SAMPLES {
+        let mut rt_src = WasmAudioRuntime::new(SAMPLE_RATE_HZ);
+        rt_src
+            .load_compiled_graph_quantized(&json_a, &song_a, 0.0)
+            .expect("setup src");
+        rt_src.set_playing(true);
+        rt_src.render_planar_in_place(WORKLET_QUANTUM_FRAMES);
+        let t0 = Instant::now();
+        rt_src
+            .load_compiled_graph_quantized(&json_b, &song_b, 1.0)
+            .expect("timed src reload");
+        with_source_ns.push(t0.elapsed().as_nanos());
+
+        let mut rt_empty = WasmAudioRuntime::new(SAMPLE_RATE_HZ);
+        rt_empty
+            .load_compiled_graph_quantized(&json_a, "", 0.0)
+            .expect("setup empty");
+        rt_empty.set_playing(true);
+        rt_empty.render_planar_in_place(WORKLET_QUANTUM_FRAMES);
+        let t1 = Instant::now();
+        rt_empty
+            .load_compiled_graph_quantized(&json_b, "", 1.0)
+            .expect("timed empty reload");
+        empty_source_ns.push(t1.elapsed().as_nanos());
+    }
+    with_source_ns.sort_unstable();
+    empty_source_ns.sort_unstable();
+    let med_with_src = with_source_ns[SAMPLES / 2];
+    let med_empty = empty_source_ns[SAMPLES / 2];
+    eprintln!(
+        "[hot_reload bench] with_source={:.2}ms vs empty_source={:.2}ms (ratio={:.2}x)",
+        med_with_src as f64 / 1e6,
+        med_empty as f64 / 1e6,
+        med_with_src as f64 / (med_empty.max(1) as f64),
+    );
+    assert!(
+        med_with_src <= med_empty * 2 + 5_000_000,
+        "load_compiled_graph with full source ({:.2}ms) regressed vs empty source ({:.2}ms): per-track source re-parsing detected!",
+        med_with_src as f64 / 1e6,
+        med_empty as f64 / 1e6,
+    );
+}

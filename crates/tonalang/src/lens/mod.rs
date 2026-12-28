@@ -14,6 +14,7 @@ mod imported_graph_lens;
 pub(crate) mod incremental;
 pub(crate) mod incremental_song;
 pub mod mix;
+pub mod mix_meta;
 pub mod modulators;
 pub mod module_params;
 pub mod pattern_vars;
@@ -68,10 +69,12 @@ pub use self::{
         set_drum_step_flam,
     },
     mix::{
-        TrackMixMutation, align_mix_rows, extract_active_track_idents, find_mix_block_span,
-        find_mix_block_span_with_ast, format_clean_pan, format_gain_db, format_mix_block_rows,
-        get_mix_block_rows, get_mix_block_rows_with_ast, materialize_and_update_mix,
-        materialize_default_mix_block, parse_mix_rows_from_snippet, update_mix_row,
+        MixMetaTable, TrackMixMetaFlags, TrackMixMutation, align_mix_rows,
+        extract_active_track_idents, extract_all_mix_meta_flags, extract_track_mix_meta_flags,
+        find_mix_block_span, find_mix_block_span_with_ast, format_clean_pan, format_gain_db,
+        format_mix_block_rows, get_mix_block_rows, get_mix_block_rows_with_ast,
+        materialize_and_update_mix, materialize_default_mix_block, parse_mix_rows_from_snippet,
+        update_mix_row,
     },
     modulators::{
         ModulationRouteLens, ModulatorDeclarationLens, ModulatorKind, ModulatorSystemLens,

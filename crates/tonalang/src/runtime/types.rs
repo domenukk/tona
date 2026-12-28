@@ -202,15 +202,43 @@ impl AutomationCurve {
     }
 }
 
+fn minimal_note_off_params(
+    src: &hashbrown::HashMap<String, serde_json::Value>,
+) -> hashbrown::HashMap<String, serde_json::Value> {
+    let mut out = hashbrown::HashMap::with_capacity(3);
+    for key in ["note", "slice_index", "sample"] {
+        if let Some(val) = src.get(key) {
+            out.insert(String::from(key), val.clone());
+        }
+    }
+    out
+}
+
+fn minimal_chord_off_params(
+    src: &hashbrown::HashMap<String, serde_json::Value>,
+) -> hashbrown::HashMap<String, serde_json::Value> {
+    let mut out = hashbrown::HashMap::with_capacity(1);
+    if let Some(val) = src.get("notes") {
+        out.insert(String::from("notes"), val.clone());
+    }
+    out
+}
+
 /// Expands raw scheduled events by generating matching `NoteOff/chord_off` events
 /// for every `NoteOn/play_chord/chords` event that has a duration.
 ///
 /// This is the single source of truth for note-off expansion, used by both
 /// `load_graph` and `hot_reload_quantized`.
 pub fn expand_note_events(events: &[ScheduledEvent]) -> Vec<ScheduledEvent> {
-    let mut expanded = Vec::new();
+    let mut expanded = Vec::with_capacity(events.len().saturating_mul(2));
     for ev in events {
-        expanded.push(ev.clone());
+        expanded.push(ScheduledEvent {
+            time_in_beats: ev.time_in_beats,
+            target_id: ev.target_id.clone(),
+            event_type: ev.event_type.clone(),
+            params: ev.params.clone(),
+            source_spans: alloc::vec::Vec::new(),
+        });
         if ev.event_type == EVENT_NOTE_ON {
             let dur = ev
                 .params
@@ -218,13 +246,11 @@ pub fn expand_note_events(events: &[ScheduledEvent]) -> Vec<ScheduledEvent> {
                 .and_then(serde_json::Value::as_f64)
                 .unwrap_or(0.5);
             if dur > 0.0 {
-                let mut off_params = ev.params.clone();
-                off_params.remove(PARAM_DURATION_BEATS);
                 expanded.push(ScheduledEvent {
                     time_in_beats: ev.time_in_beats + dur,
                     target_id: ev.target_id.clone(),
                     event_type: EVENT_NOTE_OFF.to_string(),
-                    params: off_params,
+                    params: minimal_note_off_params(&ev.params),
                     source_spans: alloc::vec::Vec::new(),
                 });
             }
@@ -235,13 +261,11 @@ pub fn expand_note_events(events: &[ScheduledEvent]) -> Vec<ScheduledEvent> {
                 .and_then(serde_json::Value::as_f64)
                 .unwrap_or(1.0);
             if dur > 0.0 {
-                let mut off_params = ev.params.clone();
-                off_params.remove(PARAM_DURATION_BEATS);
                 expanded.push(ScheduledEvent {
                     time_in_beats: ev.time_in_beats + dur,
                     target_id: ev.target_id.clone(),
                     event_type: "chord_off".to_string(),
-                    params: off_params,
+                    params: minimal_chord_off_params(&ev.params),
                     source_spans: alloc::vec::Vec::new(),
                 });
             }

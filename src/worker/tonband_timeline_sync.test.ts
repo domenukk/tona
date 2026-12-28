@@ -673,4 +673,34 @@ meter: 3/4
     expect(idbProjects.has('proj_beta/samples_manifest')).toBe(false);
     expect(deletedOpfsEntries).toContain('project_proj_beta.snap');
   });
+
+  it('preserves monotonic playing playhead when script_loaded arrives after a live hot-reload', () => {
+    const clock = { nowSec: 0.0 };
+    const { bridge } = bootRealWorkletAndBridgeVm(clock);
+
+    bridge.setLoop(0.0, 32.0, true);
+    bridge.setPlaying(true, 120.0);
+    clock.nowSec = 10.0; // 10s @ 120 BPM = beat 20.0
+    expect(bridge.getCurrentBeat()).toBeCloseTo(20.0, 5);
+
+    // Hot-reload finishes and emits script_loaded carrying a slightly earlier pre-reload beat
+    // alongside an expanded loop length. The UI playhead must NOT snap backward to 19.2.
+    bridge.ingestWorkletMessage({
+      type: 'script_loaded',
+      bpm: 120.0,
+      loopStartBeat: 0.0,
+      loopLengthBeats: 64.0,
+      loopEnabled: true,
+      beatsPerBar: 4.0,
+      eventCount: 16,
+      currentBeat: 19.2,
+    });
+    expect(bridge.getCurrentBeat()).toBeCloseTo(20.0, 5);
+    const loopAfter = JSON.parse(bridge.getLoopState()) as LoopStateDto;
+    expect(loopAfter.loopLen).toBeCloseTo(64.0, 5);
+
+    // Subsequent wall-clock advance continues smoothly from beat 20.0.
+    clock.nowSec = 11.0;
+    expect(bridge.getCurrentBeat()).toBeCloseTo(22.0, 5);
+  });
 });

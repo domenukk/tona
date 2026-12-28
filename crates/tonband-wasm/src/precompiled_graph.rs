@@ -294,7 +294,8 @@ impl WasmAudioRuntime {
         let loop_enabled = graph.loop_enabled;
         let node_count = graph.nodes.len();
         let event_count = graph.events.len();
-        mixer_dsp_ext::prepare_graph_for_mixer_extensions(&mut graph, source);
+        let mix_meta = tonalang::lens::mix::extract_all_mix_meta_flags(source);
+        mixer_dsp_ext::prepare_graph_for_mixer_extensions(&mut graph, &mix_meta);
         let (_, orig_node_samples) = self.canonicalize_graph_sample_aliases(&mut graph);
 
         self.loop_enabled = loop_enabled;
@@ -355,12 +356,12 @@ impl WasmAudioRuntime {
         }
         self.rebuild_precomputed_lookup(source);
         self.restore_aliased_lookup_node_paths(&orig_node_samples);
-        self.install_track_polarity_nodes(source);
+        self.install_track_polarity_nodes_with_meta(&mix_meta);
         self.rebuild_spanning_clip_table();
         self.session_launcher.rebuild_from_runtime(&self.runtime);
         self.session_launcher
             .hydrate_cell_follow_actions_from_source(source);
-        self.rebuild_telemetry_ext(source);
+        self.rebuild_telemetry_ext(&mix_meta);
         if was_running && had_existing_graph && saved_beat > SEEK_NOOP_EPSILON_BEATS {
             let retriggered_any = if safe_quantize_bars <= 0.0 {
                 self.silence_all_nodes_in_place();

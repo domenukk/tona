@@ -182,14 +182,13 @@ impl LiveSessionLauncher {
         }
 
         let mut track_names: Vec<String> = Vec::new();
+        let mut seen_lower: hashbrown::HashSet<String> = hashbrown::HashSet::new();
         for ev in &runtime.sorted_events {
-            if !ev.target_id.is_empty()
-                && runtime.name_to_node_id.contains_key(&ev.target_id)
-                && !track_names
-                    .iter()
-                    .any(|n| n.eq_ignore_ascii_case(&ev.target_id))
-            {
-                track_names.push(ev.target_id.clone());
+            if !ev.target_id.is_empty() && runtime.name_to_node_id.contains_key(&ev.target_id) {
+                let lower = ev.target_id.to_ascii_lowercase();
+                if seen_lower.insert(lower) {
+                    track_names.push(ev.target_id.clone());
+                }
             }
         }
         for (name, cfg) in &graph.nodes {
@@ -198,20 +197,45 @@ impl LiveSessionLauncher {
                 && !name.starts_with("__")
                 && !name.eq_ignore_ascii_case("master")
                 && !name.eq_ignore_ascii_case("out")
-                && !track_names.iter().any(|n| n.eq_ignore_ascii_case(name))
             {
                 let canon = resolve_canonical_module(&cfg.module_type);
                 if matches!(
                     canon.as_str(),
                     "PolySynth" | "DrumMachine" | "DrumSynth" | "Sampler" | "FmSynth" | "MonoSynth"
                 ) {
-                    track_names.push(name.clone());
+                    let lower = name.to_ascii_lowercase();
+                    if seen_lower.insert(lower) {
+                        track_names.push(name.clone());
+                    }
                 }
             }
         }
         track_names.sort();
 
-        for track_name in track_names {
+        // Bucket pre-resolved events per track in a single linear pass over `runtime.sorted_events`.
+        let mut track_idx_by_lower: hashbrown::HashMap<String, usize> =
+            hashbrown::HashMap::with_capacity(track_names.len());
+        for (idx, name) in track_names.iter().enumerate() {
+            track_idx_by_lower.insert(name.to_ascii_lowercase(), idx);
+        }
+        let mut per_track_events: Vec<Vec<SessionClipEvent>> = vec![Vec::new(); track_names.len()];
+        for ev in &runtime.sorted_events {
+            if ev.target_id.is_empty() {
+                continue;
+            }
+            let lower = ev.target_id.to_ascii_lowercase();
+            let Some(&t_idx) = track_idx_by_lower.get(&lower) else {
+                continue;
+            };
+            if let Some(kind) = Self::pre_resolve_event(runtime, &track_names[t_idx], ev) {
+                per_track_events[t_idx].push(SessionClipEvent {
+                    local_beat: ev.time_in_beats,
+                    kind,
+                });
+            }
+        }
+
+        for (track_name, arrangement_events) in track_names.into_iter().zip(per_track_events) {
             let Some(&node_id) = runtime.name_to_node_id.get(&track_name) else {
                 continue;
             };
@@ -222,26 +246,17 @@ impl LiveSessionLauncher {
             let is_sampler = canonical == MODULE_SAMPLER;
             let is_drum = canonical == MODULE_DRUM_MACHINE;
 
-            let mut arrangement_events: Vec<SessionClipEvent> = Vec::new();
-            for ev in &runtime.sorted_events {
-                if !ev.target_id.eq_ignore_ascii_case(&track_name) {
-                    continue;
-                }
-                if let Some(kind) = Self::pre_resolve_event(runtime, &track_name, ev) {
-                    arrangement_events.push(SessionClipEvent {
-                        local_beat: ev.time_in_beats,
-                        kind,
-                    });
-                }
-            }
-
             let mut section_clips: Vec<Vec<SessionClipEvent>> =
                 Vec::with_capacity(self.sections.len());
             for sec in &self.sections {
                 let sec_start = sec.start_beat;
                 let sec_end = sec.start_beat + sec.duration_beats;
-                let mut clip_evs = Vec::new();
-                for ev in &arrangement_events {
+                let start_idx =
+                    arrangement_events.partition_point(|e| e.local_beat < sec_start - BEAT_EPSILON);
+                let end_idx =
+                    arrangement_events.partition_point(|e| e.local_beat <= sec_end + BEAT_EPSILON);
+                let mut clip_evs = Vec::with_capacity(end_idx.saturating_sub(start_idx));
+                for ev in &arrangement_events[start_idx..end_idx] {
                     let is_release = matches!(
                         ev.kind,
                         PreResolvedClipEventKind::NoteOff { .. }

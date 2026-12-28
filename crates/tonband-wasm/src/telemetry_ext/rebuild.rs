@@ -1,9 +1,10 @@
 //! Off-real-time topology indexing for extended per-track peak, dynamics GR, modulation arc,
 //! post-EQ spectrum, and active source-span telemetry.
 
-use audio_engine::{graph::NodeId, track::TrackOutputRouting};
+use audio_engine::{graph::NodeId, hashbrown::HashMap, track::TrackOutputRouting};
 use tonalang::{
     audio_engine_bridge::resolve_canonical_module,
+    lens::mix::MixMetaTable,
     types::{
         CompiledGraph,
         constants::{NODE_MASTER, PARAM_DURATION_BEATS},
@@ -33,7 +34,8 @@ const PARAM_GAIN_KEY: &str = "gain";
 
 struct TrackMeterBuildInput<'a> {
     graph: &'a CompiledGraph,
-    source: &'a str,
+    mix_meta: &'a MixMetaTable,
+    incoming_audio_counts: &'a HashMap<&'a str, usize>,
     track_name: &'a str,
     root_node_id: NodeId,
     meter_node_id: NodeId,
@@ -81,7 +83,11 @@ fn is_internal_non_fx_stage(name: &str) -> bool {
         || name.contains(PREFADER_SEND_INFIX)
 }
 
-fn collect_track_fx_chain_names(graph: &CompiledGraph, root_name: &str) -> Vec<String> {
+fn collect_track_fx_chain_names(
+    graph: &CompiledGraph,
+    root_name: &str,
+    incoming_audio_counts: &HashMap<&str, usize>,
+) -> Vec<String> {
     let mut chain = Vec::new();
     let mut current = root_name;
     let max_hops = graph.nodes.len().max(1);
@@ -95,15 +101,10 @@ fn collect_track_fx_chain_names(graph: &CompiledGraph, root_name: &str) -> Vec<S
                 && !chain.iter().any(|seen: &String| seen == &c.target_id)
                 && graph.nodes.get(&c.target_id).is_some_and(|n| {
                     !n.params.contains_key(BUS_MEMBERS_PARAM)
-                        && graph
-                            .connections
-                            .iter()
-                            .filter(|e| {
-                                e.target_id == c.target_id
-                                    && !e.is_modulation
-                                    && e.target_param.is_none()
-                            })
-                            .count()
+                        && incoming_audio_counts
+                            .get(c.target_id.as_str())
+                            .copied()
+                            .unwrap_or(0)
                             <= 1
                 })
         });
@@ -193,8 +194,9 @@ fn collect_precomputed_source_spans(
 
 impl WasmAudioRuntime {
     /// Rebuilds precomputed extended telemetry taps, compressor GR slots, modulation routes,
-    /// and sorted source spans off the real-time audio thread after loading a graph.
-    pub(crate) fn rebuild_telemetry_ext(&mut self, source: &str) {
+    /// and sorted source spans off the real-time audio thread after loading a graph, reusing a
+    /// pre-parsed [`MixMetaTable`] to avoid per-track source re-parsing.
+    pub(crate) fn rebuild_telemetry_ext(&mut self, mix_meta: &MixMetaTable) {
         let prev_selected_name = self
             .telemetry_ext
             .selected_eq_track_idx
@@ -214,6 +216,16 @@ impl WasmAudioRuntime {
             return;
         };
 
+        let mut incoming_audio_counts: HashMap<&str, usize> =
+            HashMap::with_capacity(graph.nodes.len());
+        for conn in &graph.connections {
+            if !conn.is_modulation && conn.target_param.is_none() {
+                *incoming_audio_counts
+                    .entry(conn.target_id.as_str())
+                    .or_insert(0) += 1;
+            }
+        }
+
         let mut extra_tap_nodes: Vec<NodeId> = Vec::new();
         let mut seen_track_names: Vec<String> = Vec::new();
 
@@ -228,7 +240,8 @@ impl WasmAudioRuntime {
             let slot = build_track_meter_slot(
                 &TrackMeterBuildInput {
                     graph,
-                    source,
+                    mix_meta,
+                    incoming_audio_counts: &incoming_audio_counts,
                     track_name,
                     root_node_id: root_id,
                     meter_node_id: *final_node_id,
@@ -252,7 +265,7 @@ impl WasmAudioRuntime {
             };
             let strip_key = format!("{ret_name}{STRIP_SUFFIX}");
             let fader_key = format!("{ret_name}{FADER_SUFFIX}");
-            let fx_names = collect_track_fx_chain_names(graph, &ret_name);
+            let fx_names = collect_track_fx_chain_names(graph, &ret_name, &incoming_audio_counts);
             let tail_id = fx_names
                 .last()
                 .and_then(|n| self.runtime.name_to_node_id.get(n))
@@ -269,7 +282,8 @@ impl WasmAudioRuntime {
             let slot = build_track_meter_slot(
                 &TrackMeterBuildInput {
                     graph,
-                    source,
+                    mix_meta,
+                    incoming_audio_counts: &incoming_audio_counts,
                     track_name: &ret_name,
                     root_node_id: root_id,
                     meter_node_id,
@@ -300,6 +314,7 @@ impl WasmAudioRuntime {
             }
         }
 
+        drop(incoming_audio_counts);
         self.rebuild_modulation_routes_inner(&mut extra_tap_nodes);
         if let Some(ref g) = self.runtime.current_graph {
             collect_precomputed_source_spans(
@@ -449,11 +464,11 @@ fn build_track_meter_slot(
     extra_tap_nodes: &mut Vec<NodeId>,
 ) -> TrackMeterSlot {
     let graph = input.graph;
-    let source = input.source;
+    let mix_meta = input.mix_meta;
     let track_name = input.track_name;
     let root_node_id = input.root_node_id;
     let meter_node_id = input.meter_node_id;
-    let fx_names = collect_track_fx_chain_names(graph, track_name);
+    let fx_names = collect_track_fx_chain_names(graph, track_name, input.incoming_audio_counts);
     let mut fx_chain_nodes = Vec::with_capacity(fx_names.len());
     let mut eq_tap_node_id = meter_node_id;
     let mut stereo_width_node_id = None;
@@ -509,9 +524,8 @@ fn build_track_meter_slot(
         }
     }
 
-    let ext = tonalang::lens::mix::extract_track_mix_extensions(source, track_name);
     let mut pre_fader_send_mask = 0_u64;
-    for bus in &ext.pre_fader_sends {
+    for bus in mix_meta.pre_fader_sends(track_name) {
         if let Some(bit) = send_bus_name_to_bit(bus) {
             pre_fader_send_mask |= 1_u64 << bit;
         }
@@ -527,7 +541,7 @@ fn build_track_meter_slot(
         eq_tap_dense_id: None,
         fx_chain_nodes,
         stereo_width_node_id,
-        phase_inverted: ext.phase_inverted,
+        phase_inverted: mix_meta.is_phase_inverted(track_name),
         pre_fader_send_mask,
     }
 }
