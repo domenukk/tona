@@ -769,9 +769,26 @@ mod tests {
             .filter(|b| b.capacity() > 0)
             .count();
         assert_eq!(allocated_audio_buckets, 1);
+        let idx256 = 256_usize.ilog2() as usize;
+        assert_eq!(
+            pool.audio_buckets[idx256].capacity(),
+            4,
+            "compact warm_audio must reserve exact requested slot count"
+        );
+        let idx6 = 6_usize.ilog2() as usize;
+        assert_eq!(
+            pool.data_value_buckets[idx6].capacity(),
+            2,
+            "compact warm_data_batches must reserve exact requested slot count"
+        );
 
         let a = pool.get_audio_buffer(128, 2);
-        let b = pool.get_audio_buffer(128, 2);
+        assert!(a.silent);
+        assert!(a.as_raw().iter().all(|&s| s == 0.0));
+        let b = pool.get_stereo_audio_buffer_from_planar(&[0.25, -0.5], &[0.75, -1.0]);
+        assert!(!b.silent);
+        assert_eq!(b.channels, 2);
+        assert_eq!(b.as_raw(), &[0.25, 0.75, -0.5, -1.0]);
         let b_ptr = b.as_raw().as_ptr();
         assert_eq!(pool.in_flight_count(), 2);
         pool.return_audio_buffer(a);

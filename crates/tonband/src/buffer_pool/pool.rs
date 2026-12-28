@@ -249,6 +249,8 @@ pub struct AudioBufferPool {
     in_flight_count: isize,
     /// Sizing profile governing prewarm and `ensure_warm` capacities on this pool instance.
     profile: BufferPoolProfile,
+    /// When `true`, `warm_*` reserves exact requested slot counts instead of `local_*_limit()`.
+    compact: bool,
     #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
     shm_buffers: Vec<crate::shm::ShmRingBuffer>,
 }
@@ -265,7 +267,11 @@ impl AudioBufferPool {
     /// Bucket backing `Vec`s stay zero-capacity until warmed or populated off-RT,
     /// avoiding eager heap allocations for unused power-of-two size classes.
     #[must_use]
-    fn empty_with_profile_inner(profile: BufferPoolProfile, alloc_emergency: bool) -> Self {
+    fn empty_with_profile_inner(
+        profile: BufferPoolProfile,
+        alloc_emergency: bool,
+        compact: bool,
+    ) -> Self {
         let mut audio_buckets = Vec::with_capacity(NUM_BUCKETS);
         let mut midi_buckets = Vec::with_capacity(NUM_BUCKETS);
         let mut data_value_buckets = Vec::with_capacity(NUM_BUCKETS);
@@ -307,6 +313,7 @@ impl AudioBufferPool {
             leak_count: 0,
             in_flight_count: 0,
             profile,
+            compact,
             #[cfg(all(feature = "std", not(target_arch = "wasm32")))]
             shm_buffers: Vec::new(),
         }
@@ -314,16 +321,16 @@ impl AudioBufferPool {
 
     #[must_use]
     fn empty_with_profile(profile: BufferPoolProfile) -> Self {
-        Self::empty_with_profile_inner(profile, true)
+        Self::empty_with_profile_inner(profile, true, false)
     }
 
     /// Creates a minimal empty pool with zero pre-allocated bucket backing arrays and
     /// zero emergency scratch buffers. Call [`Self::warm_audio`], [`Self::warm_midi`],
     /// and [`Self::warm_data_batches`] off the real-time thread with exact capacities
-    /// for tight embedded SRAM budgets.
+    /// for tight embedded SRAM budgets (reserving only the requested slot counts).
     #[must_use]
     pub fn empty_compact() -> Self {
-        Self::empty_with_profile_inner(BufferPoolProfile::StudioDefault, false)
+        Self::empty_with_profile_inner(BufferPoolProfile::StudioDefault, false, true)
     }
 
     /// Creates a new buffer pool using [`BufferPoolProfile::StudioDefault`].
@@ -407,6 +414,7 @@ impl AudioBufferPool {
         capacity: usize,
         local_limit: usize,
         allow_alloc: bool,
+        exact_slots: bool,
     ) {
         if count == 0 || capacity == 0 {
             return;
@@ -416,6 +424,11 @@ impl AudioBufferPool {
             return;
         }
         let target = count.min(local_limit);
+        let reserve_target = if exact_slots {
+            local[idx].len().max(target)
+        } else {
+            local_limit
+        };
         let current_exact = local[idx]
             .iter()
             .filter(|v| v.capacity() >= capacity)
@@ -425,7 +438,7 @@ impl AudioBufferPool {
             return;
         }
         if allow_alloc {
-            let missing_slots = local_limit.saturating_sub(local[idx].capacity());
+            let missing_slots = reserve_target.saturating_sub(local[idx].capacity());
             if missing_slots > 0 {
                 local[idx].reserve_exact(missing_slots);
             }
@@ -437,8 +450,13 @@ impl AudioBufferPool {
             if let Some(mut vec) = try_pop_from_global_buckets(global, capacity) {
                 vec.clear();
                 let dst_idx = (vec.capacity().ilog2() as usize).min(local.len() - 1);
-                if allow_alloc && local[dst_idx].capacity() < local_limit {
-                    let missing = local_limit.saturating_sub(local[dst_idx].capacity());
+                let dst_reserve = if exact_slots {
+                    (local[dst_idx].len() + 1).min(local_limit)
+                } else {
+                    local_limit
+                };
+                if allow_alloc && local[dst_idx].capacity() < dst_reserve {
+                    let missing = dst_reserve.saturating_sub(local[dst_idx].capacity());
                     local[dst_idx].reserve_exact(missing);
                 }
                 if local[dst_idx].len() < local[dst_idx].capacity()
@@ -480,6 +498,7 @@ impl AudioBufferPool {
             capacity,
             limit,
             true,
+            self.compact,
         );
     }
 
@@ -494,6 +513,7 @@ impl AudioBufferPool {
             capacity,
             limit,
             true,
+            self.compact,
         );
     }
 
@@ -508,6 +528,7 @@ impl AudioBufferPool {
             capacity,
             limit,
             true,
+            self.compact,
         );
     }
 
@@ -545,6 +566,7 @@ impl AudioBufferPool {
             self.profile.audio_cap(),
             self.profile.local_audio_limit(),
             can_expand,
+            self.compact,
         );
         Self::warm_bucket(
             &mut self.midi_buckets,
@@ -553,6 +575,7 @@ impl AudioBufferPool {
             self.profile.midi_cap(),
             self.profile.local_midi_limit(),
             can_expand,
+            self.compact,
         );
         Self::warm_bucket(
             &mut self.data_value_buckets,
@@ -561,6 +584,7 @@ impl AudioBufferPool {
             self.profile.data_cap(),
             self.profile.local_batch_limit(),
             can_expand,
+            self.compact,
         );
     }
 
@@ -634,9 +658,49 @@ impl AudioBufferPool {
             vec.clear();
             vec.resize(target_len, 0.0);
         }
+        // Already zero-filled above; set `silent = true` directly without a second `.fill(0.0)`.
         let mut buf = crate::graph::AudioBuffer::from_pooled(PooledBuffer::new(vec), channels);
-        buf.make_silent();
+        buf.silent = true;
         buf
+    }
+
+    /// Acquires a pooled stereo [`AudioBuffer`](crate::graph::AudioBuffer) populated directly
+    /// from planar `left` and `right` slices without a redundant pre-zero pass.
+    ///
+    /// Frames beyond the shorter slice or (when pool expansion is disabled on RT) beyond the
+    /// popped buffer's capacity are truncated without allocating.
+    #[inline]
+    pub fn get_stereo_audio_buffer_from_planar(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+    ) -> crate::graph::AudioBuffer {
+        const STEREO_CHANNELS: usize = 2;
+        let frames = left.len().min(right.len());
+        let requested = frames.saturating_mul(STEREO_CHANNELS);
+        let mut vec = self.get_vec_f32(requested);
+        vec.clear();
+        let clamped_frames = if !self.allow_expansion && requested > vec.capacity() {
+            #[cfg(feature = "std")]
+            let is_rt = crate::safety::is_in_real_time_context();
+            #[cfg(not(feature = "std"))]
+            let is_rt = true;
+            if is_rt {
+                vec.capacity() / STEREO_CHANNELS
+            } else {
+                frames
+            }
+        } else {
+            frames
+        };
+        if clamped_frames > 0 && vec.capacity() < clamped_frames * STEREO_CHANNELS {
+            vec.reserve_exact(clamped_frames * STEREO_CHANNELS - vec.capacity());
+        }
+        for (&sample_l, &sample_r) in left[..clamped_frames].iter().zip(&right[..clamped_frames]) {
+            vec.push(sample_l);
+            vec.push(sample_r);
+        }
+        crate::graph::AudioBuffer::from_pooled(PooledBuffer::new(vec), STEREO_CHANNELS)
     }
 
     /// Convenience alias for [`get_audio_buffer`](Self::get_audio_buffer) –
@@ -752,6 +816,7 @@ impl AudioBufferPool {
     }
 
     /// Returns an audio buffer to the pool.
+    #[inline]
     pub fn return_audio_buffer(&mut self, buf: crate::graph::AudioBuffer) {
         let vec = buf.into_inner().into_inner();
         self.return_vec_f32(vec);
@@ -941,6 +1006,7 @@ impl AudioBufferPool {
     }
 
     /// Returns a `Vec<DataValue>` container to the pool, guaranteeing that all contained buffers are also returned.
+    #[inline]
     pub fn return_data_value_vec(&mut self, mut vec: Vec<crate::graph::DataValue>) {
         self.in_flight_count = self.in_flight_count.saturating_sub(1);
         while let Some(val) = vec.pop() {
@@ -972,12 +1038,14 @@ impl AudioBufferPool {
     }
 
     /// Gets a `DataBatch` from the pool.
+    #[inline]
     pub fn get_data_batch(&mut self, capacity: usize) -> crate::graph::DataBatch {
         let vec = self.get_data_value_vec(capacity);
         crate::graph::DataBatch(PooledBuffer::new(vec))
     }
 
     /// Returns a `DataBatch` to the pool.
+    #[inline]
     pub fn return_data_batch(&mut self, batch: crate::graph::DataBatch) {
         self.return_data_value_vec(batch.into_inner());
     }
