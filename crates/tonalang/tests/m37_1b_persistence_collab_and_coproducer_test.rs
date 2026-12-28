@@ -1033,7 +1033,7 @@ lead = Saw(cutoff: 1200hz)
     clear_coproducer_session_history("m37httpchat01");
 
     // Part D: Exercise pure-Rust OpenAI `/v1/chat/completions` client directly (same path used
-    // on CI runners without an Antigravity CLI), including prompt mid-stream cancellation.
+    // on CI runners without a local agy-bridge CLI), including prompt mid-stream cancellation.
     clear_coproducer_session_history("m37openaisess");
     let openai_v1_url = format!("{}/v1", mock.base_url());
     let oai_resp = studio.execute_command(StudioBridgeRequest::RunCoProducerAgent {
