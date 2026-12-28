@@ -123,6 +123,14 @@ jobs:
         if: matrix.shard == 'checks'
         run: cargo run -q -j 4 -p tonalang --bin tona-fmt -- --check crates/tonalang/stdlib crates/tonalang/examples examples
 
+      - name: Run Rust-Python analysis parity pytest suite
+        if: matrix.shard == 'checks'
+        env:
+          PYTHONPATH: scripts
+        run: |
+          cargo build -j 4 -p tonalang --bin tona-measure
+          python3 -B -m pytest scripts/test_rust_python_analysis_parity.py
+
       - name: Run lint hygiene gate (including self-test)
         if: matrix.shard == 'checks'
         run: |
@@ -155,7 +163,27 @@ jobs:
       - name: Run tests (tonalang)
         if: matrix.shard == 'tonalang'
         run: |
-          cargo test -j 4 -p tonalang -- --test-threads=2
+          df -h /
+          cargo test -j 2 -p tonalang --lib --bins -- --test-threads=2
+          mapfile -t test_targets < <(
+            {
+              find crates/tonalang/tests -maxdepth 1 -name '*.rs' -exec basename {} .rs \;
+              find crates/tonalang/tests -mindepth 2 -maxdepth 2 -name 'main.rs' -exec dirname {} \; | xargs -n1 basename
+            } | sort -u
+          )
+          echo "Running ${#test_targets[@]} tonalang integration test targets in batches of 20"
+          for ((i = 0; i < ${#test_targets[@]}; i += 20)); do
+            batch=("${test_targets[@]:i:20}")
+            args=()
+            for t in "${batch[@]}"; do
+              args+=(--test "$t")
+            done
+            echo "=== Batch $((i / 20 + 1)): ${batch[0]} .. ${batch[${#batch[@]}-1]} (${#batch[@]} targets) ==="
+            cargo test -j 2 -p tonalang "${args[@]}" -- --test-threads=2
+            for t in "${batch[@]}"; do
+              rm -f target/debug/build/tonalang/*/out/"${t}-"* target/debug/deps/"${t}-"*
+            done
+          done
           cargo clean -p tonalang
           df -h /
 
@@ -435,7 +463,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y python3-pytest python3-yaml python3-numpy python3-scipy ffmpeg
-          python3 -B -m pytest scripts/
+          python3 -B -m pytest scripts/ --ignore=scripts/test_rust_python_analysis_parity.py
 
   flutter-daw:
     runs-on: ubuntu-latest
@@ -672,7 +700,7 @@ jobs:
         run: |
           flutter pub get
           flutter analyze --no-pub --no-fatal-infos --fatal-warnings
-          flutter test --concurrency=2 --timeout=180s
+          flutter test --concurrency=2 --timeout=180s --reporter=expanded
 
       - name: Build release Windows Tona
         if: matrix.os == 'windows-latest'

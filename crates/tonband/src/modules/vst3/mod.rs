@@ -91,7 +91,7 @@ pub struct SandboxedVst3Node {
     pub param_name_to_id: hashbrown::HashMap<String, u32>,
     pub fallback: phc::HeadlessPluginFallback,
     last_node_id: NodeId,
-    rt_scratch: OopAudioScratch,
+    rt_scratch: Box<OopAudioScratch>,
 }
 
 impl Default for SandboxedVst3Node {
@@ -170,11 +170,11 @@ impl SandboxedVst3Node {
         let cached_latency = host.latency_samples();
         let cached_tail = host.tail_samples();
         let out_ch = DEFAULT_MAIN_CHANNELS * (1 + DECLARED_AUX_OUT_BUSES);
-        let rt_scratch = OopAudioScratch::new_for_host(
+        let rt_scratch = Box::new(OopAudioScratch::new_for_host(
             DEFAULT_MAIN_CHANNELS,
             out_ch,
             DEFAULT_INIT_MAX_BLOCK_SIZE,
-        );
+        ));
 
         Self {
             param_mod_id: -1.0,
@@ -227,7 +227,7 @@ impl SandboxedVst3Node {
             param_name_to_id,
             fallback: phc::HeadlessPluginFallback::default(),
             last_node_id: NodeId::default(),
-            rt_scratch: OopAudioScratch::new_headless(),
+            rt_scratch: Box::new(OopAudioScratch::new_headless()),
         }
     }
 
