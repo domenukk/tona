@@ -11,10 +11,6 @@ use alloc::vec::Vec;
 
 use num_complex::Complex;
 
-use crate::{
-    dsp::microfft_wrapper::{Fft4096, FftImpl},
-    fast_math::ext::FastMathExt,
-};
 // Called by path: `f32::mul_add` is std-only, and whether std's inherent method is in
 // scope depends on the rest of the build (no_std aarch64 hosts take the NEON path too).
 #[cfg(any(
@@ -22,6 +18,10 @@ use crate::{
     all(target_arch = "aarch64", any(feature = "std", target_feature = "neon"))
 ))]
 use crate::fast_math::ext::MissingFloatExt;
+use crate::{
+    dsp::microfft_wrapper::{Fft4096, FftImpl},
+    fast_math::ext::FastMathExt,
+};
 
 /// Default threshold for absolute thresholding in YIN.
 pub const DEFAULT_YIN_THRESHOLD: f32 = 0.15;
