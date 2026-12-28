@@ -501,7 +501,9 @@ jobs:
       - name: Run Python QA and audio analysis tests
         env:
           PYTHONPATH: scripts
-        run: python3 -B -m pytest scripts/
+        run: |
+          cargo build -j 4 -p tonalang --no-default-features --features "std,all_modules,super-nodes,time-stretch,flacenc,symphonia,native-codecs" --bin tona-measure
+          python3 -B -m pytest scripts/
 
       - name: Upload built tonband SDK package for browser E2E
         uses: actions/upload-artifact@v4
