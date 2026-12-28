@@ -148,7 +148,8 @@ jobs:
         run: |
           df -h /
           cargo test -j 4 -p tonarack -p tonarack-vut -p e2e_tests -- --test-threads=2
-          cargo clean -p tonarack -p tonarack-vut -p e2e_tests
+          cargo test -j 2 -p tonalang --test vst3_clap_hosting_test -- --test-threads=1
+          cargo clean -p tonarack -p tonarack-vut -p e2e_tests -p tonalang
           df -h /
 
       - name: Run tests (tona-studio-native)
@@ -169,7 +170,7 @@ jobs:
             {
               find crates/tonalang/tests -maxdepth 1 -name '*.rs' -exec basename {} .rs \;
               find crates/tonalang/tests -mindepth 2 -maxdepth 2 -name 'main.rs' -exec dirname {} \; | xargs -n1 basename
-            } | sort -u
+            } | grep -vx 'vst3_clap_hosting_test' | sort -u
           )
           echo "Running ${#test_targets[@]} tonalang integration test targets in batches of 20"
           for ((i = 0; i < ${#test_targets[@]}; i += 20)); do
@@ -558,15 +559,22 @@ jobs:
           node ../scripts/finalize_tonband_wasm_pkg.mjs
 
   cross-os-check:
-    name: Cross-OS Check (${{ matrix.os }})
+    name: Cross-OS Check (${{ matrix.label }})
     runs-on: ${{ matrix.os }}
     timeout-minutes: 120
     strategy:
       fail-fast: false
       matrix:
-        os:
-          - macos-latest
-          - windows-latest
+        include:
+          - os: macos-latest
+            label: macos-latest
+            part: all
+          - os: windows-latest
+            label: windows-latest-rust
+            part: rust
+          - os: windows-latest
+            label: windows-latest-flutter
+            part: flutter
     defaults:
       run:
         shell: bash
@@ -594,6 +602,7 @@ jobs:
           command -v pkg-config >/dev/null || brew install pkg-config
 
       - name: Check core workspace crates
+        if: matrix.part == 'all' || matrix.part == 'rust'
         run: |
           cargo check -j 4 \
             -p tonband \
@@ -614,6 +623,7 @@ jobs:
           cargo check -j 4 -p tonband --features vst3
 
       - name: Check and test host daemons
+        if: matrix.part == 'all' || matrix.part == 'rust'
         run: |
           for c in tonband-plugin-host tonband-clap-host tonband-au-host; do
             cargo check --manifest-path "crates/$c/Cargo.toml" --all-targets -j 4
@@ -634,18 +644,18 @@ jobs:
           df -h .
 
       - name: Run core Rust lib tests on Windows
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'rust'
         run: |
           cargo test -j 4 -p tonband -p tona-studio-protocol -p tona-studio-core -p tona-project-store -p vut-core -p vut -p vut-audio --lib -- --test-threads=2
           cargo clean -p vut -p vut-audio
 
       - name: Run release licenses and readmes test on Windows
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'rust'
         run: |
           cargo test -j 4 -p tonalang --test release_licenses_and_readmes_test -- --test-threads=2
 
       - name: Run tona-studio-native and m37_2 synthetic guards on Windows
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'rust'
         run: |
           cargo test -j 4 -p tona-studio-native --lib --test native_push_test --test m37_1b_persistence_error_and_ui_session_test -- --test-threads=2
           cargo test -j 4 -p tona-studio-native --test m37_2_whole_repo_artifact_freshness_test guards_reject_synthetic_custom_section_byte_drift_and_stale_mtime -- --test-threads=2
@@ -656,13 +666,13 @@ jobs:
           df -h .
 
       - name: Install prebuilt wasm-bindgen-cli on Windows
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@${{ env.WASM_BINDGEN_CLI_VERSION }}
 
       - name: Set up Node.js and build studio WASM bundles on Windows
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -670,13 +680,13 @@ jobs:
           cache-dependency-path: tona/package-lock.json
 
       - name: Install npm dependencies and fast WASM pkg on Windows
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
         run: |
           npm ci
           npm run build:wasm:fast
 
       - name: Install ffmpeg on Windows
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
         run: |
           if ! command -v ffmpeg >/dev/null; then
             choco install ffmpeg -y --no-progress
@@ -688,14 +698,14 @@ jobs:
           ffmpeg -version
 
       - name: Set up Flutter on Windows
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
         uses: subosito/flutter-action@v2
         with:
           channel: "stable"
           cache: true
 
       - name: Analyze and test Windows Tona
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
         working-directory: tona/tona
         run: |
           flutter pub get
@@ -703,7 +713,7 @@ jobs:
           flutter test --concurrency=2 --timeout=180s --reporter=expanded
 
       - name: Build release Windows Tona
-        if: matrix.os == 'windows-latest'
+        if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
         working-directory: tona/tona
         run: |
           flutter build windows --release
