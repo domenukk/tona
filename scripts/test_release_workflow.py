@@ -259,6 +259,7 @@ def test_rust_ci_workflow_structure_and_caching() -> None:
         "web-embedding-e2e",
         "flutter-daw",
         "cross-os-check",
+        "windows-flutter",
     }
     assert set(jobs.keys()) == expected_jobs
 
@@ -279,6 +280,7 @@ def test_rust_ci_workflow_structure_and_caching() -> None:
         "typescript-and-vitest",
         "flutter-daw",
         "cross-os-check",
+        "windows-flutter",
     ):
         steps = jobs[rust_job]["steps"]
         cache_steps = [
@@ -357,8 +359,16 @@ def test_rust_ci_workflow_structure_and_caching() -> None:
         if isinstance(s, dict) and isinstance(s.get("run"), str)
     )
     assert "sudo " not in cross_os_runs, "cross-os-check must not run sudo on Windows"
-    assert "tonalang/server,tonalang/mp3" in cross_os_runs
-    assert "--reporter=expanded" in cross_os_runs
+
+    win_flutter_runs = "\n".join(
+        s["run"]
+        for s in jobs["windows-flutter"]["steps"]
+        if isinstance(s, dict) and isinstance(s.get("run"), str)
+    )
+    assert "sudo " not in win_flutter_runs, "windows-flutter must not run sudo on Windows"
+    assert "tonalang/server,tonalang/mp3" in win_flutter_runs
+    assert "--reporter=expanded" in win_flutter_runs
+    assert "ffmpeg" in win_flutter_runs
 
     flutter_runs = "\n".join(
         s["run"]

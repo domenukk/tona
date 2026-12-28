@@ -710,18 +710,6 @@ jobs:
             rm -rf "crates/$c/target"
           done
 
-      - name: Build Windows FFI DLLs
-        if: matrix.os == 'windows-latest'
-        run: |
-          df -h .
-          cargo build --release -j 4 -p tonalang -p tona-studio-native --features tonalang/server,tonalang/mp3 --lib
-          mkdir -p target/debug target/ffi_dlls
-          cp target/release/tonalang.dll target/ffi_dlls/tonalang.dll
-          cp target/release/tona_studio_native.dll target/ffi_dlls/tona_studio_native.dll
-          cp target/ffi_dlls/*.dll target/debug/
-          rm -rf target/release
-          df -h .
-
       - name: Run core Rust lib tests on Windows
         if: matrix.os == 'windows-latest'
         run: |
@@ -733,8 +721,44 @@ jobs:
         run: |
           cargo test -j 4 -p tonalang --test release_licenses_and_readmes_test -- --test-threads=2
 
+  windows-flutter:
+    name: Windows FFI & Flutter
+    runs-on: windows-latest
+    timeout-minutes: 120
+    defaults:
+      run:
+        shell: bash
+        working-directory: tona
+
+    steps:
+      - name: Checkout tona
+        uses: actions/checkout@v4
+        with:
+          path: tona
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tona
+          cache-on-failure: true
+
+      - name: Build Windows FFI DLLs
+        run: |
+          df -h .
+          cargo build --release -j 4 -p tonalang -p tona-studio-native --features tonalang/server,tonalang/mp3 --lib
+          mkdir -p target/debug target/ffi_dlls
+          cp target/release/tonalang.dll target/ffi_dlls/tonalang.dll
+          cp target/release/tona_studio_native.dll target/ffi_dlls/tona_studio_native.dll
+          cp target/ffi_dlls/*.dll target/debug/
+          rm -rf target/release
+          df -h .
+
       - name: Run tona-studio-native and m37_2 synthetic guards on Windows
-        if: matrix.os == 'windows-latest'
         run: |
           cargo test -j 4 -p tona-studio-native --lib --test native_push_test --test m37_1b_persistence_error_and_ui_session_test -- --test-threads=2
           cargo test -j 4 -p tona-studio-native --test m37_2_whole_repo_artifact_freshness_test guards_reject_synthetic_custom_section_byte_drift_and_stale_mtime -- --test-threads=2
@@ -745,13 +769,11 @@ jobs:
           df -h .
 
       - name: Install prebuilt wasm-bindgen-cli on Windows
-        if: matrix.os == 'windows-latest'
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@${{ env.WASM_BINDGEN_CLI_VERSION }}
 
       - name: Set up Node.js and build studio WASM bundles on Windows
-        if: matrix.os == 'windows-latest'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -759,20 +781,28 @@ jobs:
           cache-dependency-path: tona/package-lock.json
 
       - name: Install npm dependencies and fast WASM pkg on Windows
-        if: matrix.os == 'windows-latest'
         run: |
           npm ci
           npm run build:wasm:fast
 
+      - name: Install ffmpeg on Windows
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            choco install ffmpeg -y --no-progress
+            if ! command -v ffmpeg >/dev/null && [ -x /c/ProgramData/chocolatey/bin/ffmpeg.exe ]; then
+              export PATH="$PATH:/c/ProgramData/chocolatey/bin"
+              echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
+            fi
+          fi
+          ffmpeg -version
+
       - name: Set up Flutter on Windows
-        if: matrix.os == 'windows-latest'
         uses: subosito/flutter-action@v2
         with:
           channel: "stable"
           cache: true
 
       - name: Analyze and test Windows Tona
-        if: matrix.os == 'windows-latest'
         working-directory: tona/tona
         run: |
           flutter pub get
@@ -780,7 +810,6 @@ jobs:
           flutter test --no-pub --concurrency=2 --timeout=180s --reporter=expanded
 
       - name: Build release Windows Tona
-        if: matrix.os == 'windows-latest'
         working-directory: tona/tona
         run: |
           flutter build windows --release
