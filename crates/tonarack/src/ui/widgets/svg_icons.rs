@@ -1,9 +1,9 @@
 //! High-DPI supersampled vector/SVG icon renderer and cache for Bevy UI controls.
 //!
 //! Rasterizes clean 24×24 SVG vector geometry at 6×6 supersampling into cached
-//! `32×32` RGBA8 `Image` handles stored in [`SvgIconAtlas`](crate::ui::widgets::svg_icons::SvgIconAtlas),
+//! `32×32` RGBA8 `Image` handles stored in [`SvgIconAtlas`],
 //! and attaches tinted [`ImageNode`] components to any UI entity carrying
-//! [`SvgIcon`](crate::ui::widgets::svg_icons::SvgIcon).
+//! [`SvgIcon`].
 
 use std::collections::HashMap;
 

@@ -1,6 +1,6 @@
-//! Fixed-pool O(1)-DOM virtualized list & grid recycler ([`VirtualList`](crate::widgets::virtual_list::VirtualList)).
+//! Fixed-pool O(1)-DOM virtualized list & grid recycler ([`VirtualList`]).
 //!
-//! Reads live scroll offsets from the enclosing [`ScrollState`](crate::scroll::ScrollState) (or `UiGlobalTransform` +
+//! Reads live scroll offsets from the enclosing [`ScrollState`] (or `UiGlobalTransform` +
 //! `ComputedNode`, with legacy `GlobalTransform` fallback) so 10,000+ row virtualization runs
 //! identically under both [`VutGamePlugin`](crate::VutGamePlugin) (`attach_3d_transforms_to_nodes: false`)
 //! and [`VutPlugin`](crate::VutPlugin).
