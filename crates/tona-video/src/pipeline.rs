@@ -264,6 +264,47 @@ struct CompiledKernels {
     post: Arc<dyn ComputeKernel>,
 }
 
+#[cfg(target_os = "windows")]
+const WINDOWS_GPU_COMPILER_STACK_BYTES: usize = 8 * 1024 * 1024;
+
+/// Executes GPU device initialization or shader compilation on an 8 MiB stack on Windows so
+/// `naga` + DX12/FXC shader compilation never overflows the 1 MiB default main-thread stack of
+/// Windows host processes (including Flutter apps and `flutter_tester.exe` over `dart:ffi`).
+fn run_on_gpu_compiler_stack<T, F>(f: F) -> Result<T, VideoError>
+where
+    T: Send + 'static,
+    F: FnOnce() -> Result<T, VideoError> + Send + 'static,
+{
+    #[cfg(target_os = "windows")]
+    {
+        let handle = std::thread::Builder::new()
+            .name(String::from("tona-video-gpu-init"))
+            .stack_size(WINDOWS_GPU_COMPILER_STACK_BYTES)
+            .spawn(f)
+            .map_err(|err| {
+                VideoError::Device(DeviceError::Backend {
+                    message: format!("failed to spawn GPU shader compiler thread: {err}"),
+                })
+            })?;
+        handle.join().map_err(|panic_payload| {
+            let detail = if let Some(s) = panic_payload.downcast_ref::<&str>() {
+                (*s).to_owned()
+            } else if let Some(s) = panic_payload.downcast_ref::<String>() {
+                s.clone()
+            } else {
+                String::from("unknown panic payload")
+            };
+            VideoError::Device(DeviceError::Backend {
+                message: format!("GPU shader compiler thread panicked: {detail}"),
+            })
+        })?
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        f()
+    }
+}
+
 static DEFAULT_VULKAN_DEVICE: OnceLock<Arc<dyn ComputeDevice>> = OnceLock::new();
 static DEFAULT_WGPU_DEVICE: OnceLock<Arc<dyn ComputeDevice>> = OnceLock::new();
 static VIDEO_KERNELS: Mutex<Vec<(Weak<dyn ComputeDevice>, CompiledKernels)>> =
@@ -476,8 +517,12 @@ impl GpuVideoRenderer {
                 .include_all(shader::FRAGMENTS.iter().copied());
             return self.set_custom_scene_template(&tmpl);
         }
-        let spec = KernelSpec::new(KERNEL_ID_BG_CUSTOM, custom_bg_wgsl);
-        let custom_bg = self.device.compile(&spec)?;
+        let device = Arc::clone(&self.device);
+        let wgsl_owned = custom_bg_wgsl.to_owned();
+        let custom_bg = run_on_gpu_compiler_stack(move || {
+            let spec = KernelSpec::new(KERNEL_ID_BG_CUSTOM, &wgsl_owned);
+            Ok(device.compile(&spec)?)
+        })?;
         Self::verify_uniform_binding_layout(custom_bg.as_ref())?;
         self.custom_bg_kernel = Some(custom_bg);
         self.has_user_custom_scene = true;
@@ -540,7 +585,7 @@ impl GpuVideoRenderer {
             let kernels = Self::get_or_compile_kernels(device)?;
             return Ok((Arc::clone(device), kernels));
         }
-        let context = Self::init_vulkan_context()?;
+        let context = run_on_gpu_compiler_stack(Self::init_vulkan_context)?;
         let device: Arc<dyn ComputeDevice> = Arc::new(context);
         let kernels = Self::get_or_compile_kernels(&device)?;
         let shared = DEFAULT_VULKAN_DEVICE.get_or_init(|| Arc::clone(&device));
@@ -558,7 +603,7 @@ impl GpuVideoRenderer {
             let kernels = Self::get_or_compile_kernels(device)?;
             return Ok((Arc::clone(device), kernels));
         }
-        let wgpu_device = Self::init_wgpu_device()?;
+        let wgpu_device = run_on_gpu_compiler_stack(Self::init_wgpu_device)?;
         let device: Arc<dyn ComputeDevice> = Arc::new(wgpu_device);
         let kernels = Self::get_or_compile_kernels(&device)?;
         let shared = DEFAULT_WGPU_DEVICE.get_or_init(|| Arc::clone(&device));
@@ -571,6 +616,13 @@ impl GpuVideoRenderer {
     }
 
     fn compile_and_verify_kernels(
+        device: &Arc<dyn ComputeDevice>,
+    ) -> Result<CompiledKernels, VideoError> {
+        let device = Arc::clone(device);
+        run_on_gpu_compiler_stack(move || Self::compile_and_verify_kernels_inner(&device))
+    }
+
+    fn compile_and_verify_kernels_inner(
         device: &Arc<dyn ComputeDevice>,
     ) -> Result<CompiledKernels, VideoError> {
         const BUILTIN_KERNEL_COUNT: usize = 6;

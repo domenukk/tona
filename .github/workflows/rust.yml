@@ -245,7 +245,8 @@ jobs:
 
       - name: Run tests (tonalang)
         run: |
-          cargo test -j 4 -p tonalang -- --test-threads=2
+          cargo test -j 4 -p tonalang --lib --bins -- --test-threads=2
+          cargo test -j 4 -p tonalang --tests -- --test-threads=2
           cargo clean -p tonalang
           df -h /
 
