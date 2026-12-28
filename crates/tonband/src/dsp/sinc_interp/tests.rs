@@ -83,6 +83,7 @@ fn test_stereo_sinc_and_hermite_match_per_channel_strided() {
     }
 }
 
+#[cfg(not(feature = "mcu-lite"))]
 #[test]
 fn test_mipmapped_and_direct_sinc_eliminate_alias_at_plus_18_and_plus_24_semitones() {
     let sr = 48_000.0f64;
@@ -126,6 +127,19 @@ fn test_mipmapped_and_direct_sinc_eliminate_alias_at_plus_18_and_plus_24_semiton
             "Expected direct LUT aliased foldback at +{semitones}st on 9kHz tone to be < -60 dBFS, got {direct_db:.2} dBFS"
         );
     }
+}
+
+#[cfg(feature = "mcu-lite")]
+#[test]
+fn test_mcu_lite_hermite_clamps_out_of_range_and_non_finite_frac() {
+    let mono = [0.25_f32, -0.5, 0.75, -0.25, 0.5, 0.1];
+    assert_eq!(sinc_interp_strided(&mono, 2, f32::NAN, 1, 0), 0.0);
+    assert_eq!(sinc_interp_strided(&mono, 2, f32::INFINITY, 1, 0), 0.0);
+    assert_eq!(sinc_interp_strided(&mono, 2, f32::NEG_INFINITY, 1, 0), 0.0);
+    let at_zero = sinc_interp_strided(&mono, 2, 0.0, 1, 0);
+    let at_one = sinc_interp_strided(&mono, 2, 1.0, 1, 0);
+    assert!((sinc_interp_strided(&mono, 2, -5.0, 1, 0) - at_zero).abs() < 1e-6);
+    assert!((sinc_interp_strided(&mono, 2, 100.0, 1, 0) - at_one).abs() < 1e-6);
 }
 
 #[test]

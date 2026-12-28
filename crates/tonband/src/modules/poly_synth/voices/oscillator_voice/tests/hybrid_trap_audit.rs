@@ -76,6 +76,7 @@ fn rms_dbfs(samples: &[f32]) -> f64 {
 
 /// Gate R (a): Narrow-duty `#pulse` (`timbre = 0.82`, `duty = 0.828`) at C7 (`2093 Hz`) must keep
 /// 8-point septic B-spline BLEP active (`dt <= BLEP_MAX_PHASE_INC`) rather than dropping to 2-point BLEP.
+#[cfg(not(feature = "mcu-lite"))]
 #[test]
 fn pulse_narrow_duty_high_register_septic_blep_suppresses_aliasing() {
     const NOTE_C7_HZ: f32 = 2_093.004_6;
