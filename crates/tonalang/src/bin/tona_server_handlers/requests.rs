@@ -316,6 +316,11 @@ pub fn check_jammer_bridge_command_allowed(
         })
     };
     match cmd {
+        StudioBridgeRequest::RunCoProducerAgent {
+            source: Some(code), ..
+        } => {
+            check_explicit_main_code_jammer_allowed(code, &cur_main, &cur_files)?;
+        }
         StudioBridgeRequest::LoadScript { code, .. }
         | StudioBridgeRequest::LoadScriptWithFiles { code, .. }
         | StudioBridgeRequest::LoadRemoteScript { code, .. } => {
@@ -515,6 +520,61 @@ pub fn check_jammer_bridge_command_allowed(
     Ok(())
 }
 
+fn check_explicit_main_code_jammer_allowed(
+    code: &str,
+    cur_main: &str,
+    cur_files: &std::collections::BTreeMap<String, String>,
+) -> Result<(), String> {
+    if tonalang::collab::is_destructive_ast_deletion(cur_main, 0, cur_main.len(), code) {
+        return Err(String::from(
+            "Role Jammer is not permitted to delete tracks or wipe the script",
+        ));
+    }
+    let has_imports = !tonalang::workspace::discover_tracks_from_main_imports(code).is_empty();
+    if !has_imports {
+        for path in cur_files.keys() {
+            if path.starts_with("tracks/") && path != "main.tona" {
+                return Err(format!(
+                    "Role Jammer is not permitted to delete track file '{path}'"
+                ));
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Validates Jammer destructive-edit rules and track locks for an explicit `main.tona` replacement
+/// applied by `sync_explicit_main_code_to_slot` (matching its `has_imports` track-file retention).
+///
+/// # Errors
+/// Returns a human-readable rejection reason when the replacement would delete tracks for a
+/// `Jammer` or violate any active track lock / `// role_lock:` directive.
+pub fn check_explicit_main_code_mutation_allowed(
+    code: &str,
+    slot: &tonalang::server_hardening::ServerSessionSlot,
+    collab_manager: &tonalang::collab::CollabSessionManager,
+    caller_peer_id: Option<&str>,
+    caller_role: Option<tonalang::collab::SessionRole>,
+) -> Result<(), String> {
+    let (cur_main, cur_files) = current_slot_workspace_files(slot, collab_manager);
+    if caller_role == Some(tonalang::collab::SessionRole::Jammer) {
+        check_explicit_main_code_jammer_allowed(code, &cur_main, &cur_files)?;
+    }
+    let has_imports = !tonalang::workspace::discover_tracks_from_main_imports(code).is_empty();
+    let mut next_files = if has_imports {
+        cur_files
+    } else {
+        std::collections::BTreeMap::new()
+    };
+    next_files.insert(String::from("main.tona"), String::from(code));
+    collab_manager.check_bridge_files_replacement_track_locks(
+        &slot.session_id,
+        caller_peer_id,
+        caller_role,
+        &next_files,
+    )
+}
+
 fn normalize_http_track_key(raw_key: &str) -> String {
     let trimmed = raw_key.trim();
     if trimmed.is_empty() || trimmed == "main.tona" {
@@ -549,7 +609,7 @@ pub fn check_bridge_command_track_locks(
         collab::BridgeFileEditLockCheck, ffi::StudioBridgeRequest,
         ffi_studio_state::StudioDomainEvent,
     };
-    let (_cur_main, cur_files) = current_slot_workspace_files(slot, collab_manager);
+    let (cur_main, cur_files) = current_slot_workspace_files(slot, collab_manager);
     let check_span = |rel_path: &str, s: usize, e: usize, repl: &str| {
         collab_manager.check_bridge_file_edit_track_locks(&BridgeFileEditLockCheck {
             session_hash: &slot.session_id,
@@ -562,6 +622,24 @@ pub fn check_bridge_command_track_locks(
         })
     };
     match cmd {
+        StudioBridgeRequest::RunCoProducerAgent {
+            source: Some(code), ..
+        } => {
+            let has_imports =
+                !tonalang::workspace::discover_tracks_from_main_imports(code).is_empty();
+            let mut next_files = if has_imports {
+                cur_files
+            } else {
+                std::collections::BTreeMap::new()
+            };
+            next_files.insert(String::from("main.tona"), code.clone());
+            collab_manager.check_bridge_files_replacement_track_locks(
+                &slot.session_id,
+                caller_peer_id,
+                caller_role,
+                &next_files,
+            )?;
+        }
         StudioBridgeRequest::LoadScript { code, .. }
         | StudioBridgeRequest::LoadScriptWithFiles { code, .. }
         | StudioBridgeRequest::LoadRemoteScript { code, .. } => {
@@ -751,7 +829,42 @@ pub fn check_bridge_command_track_locks(
                     &next_files,
                 )?;
             }
-            _ => {}
+            other => {
+                let mut targets =
+                    tonalang::ffi_studio_state::domain_events::DomainEventTrackTargets::default();
+                other.collect_track_lock_targets(&mut targets);
+                if targets.seq_indices.is_empty() && targets.pattern_indices.is_empty() {
+                    collab_manager.check_bridge_tracks_locked(
+                        &slot.session_id,
+                        caller_peer_id,
+                        caller_role,
+                        &targets.track_ids,
+                        targets.updating_only_role_lock,
+                    )?;
+                } else {
+                    let lens = tonalang::lens::extract_document_lens(&cur_main);
+                    let mut owned: Vec<String> =
+                        targets.track_ids.iter().map(|s| String::from(*s)).collect();
+                    for idx in targets.seq_indices {
+                        if let Some(seq) = lens.melodic_sequences.get(idx) {
+                            owned.push(seq.instrument_id.clone());
+                        }
+                    }
+                    for idx in targets.pattern_indices {
+                        if let Some(pat) = lens.drum_patterns.get(idx) {
+                            owned.push(pat.instrument_id.clone());
+                        }
+                    }
+                    let refs: Vec<&str> = owned.iter().map(String::as_str).collect();
+                    collab_manager.check_bridge_tracks_locked(
+                        &slot.session_id,
+                        caller_peer_id,
+                        caller_role,
+                        &refs,
+                        targets.updating_only_role_lock,
+                    )?;
+                }
+            }
         },
         _ => {}
     }

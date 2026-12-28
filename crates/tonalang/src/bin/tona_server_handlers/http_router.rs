@@ -44,11 +44,11 @@ use super::{
     attach_cors_for_origin, empty_status_response, forbidden_origin_response, handle_agent_cancel,
     handle_agent_chat, handle_agent_lint, handle_agent_status, handle_sample_upload,
     handle_static_or_not_found_with_query, handle_tona_blob_fetch, handle_tona_blob_upload,
-    handle_tona_command, handle_tona_compile, handle_tona_completions, handle_tona_render,
-    header_str, is_reserved_api_or_ws_path, json_response, read_request_body_bytes,
-    read_request_body_string, too_many_requests_response, try_parse_json_dto,
-    unauthorized_response, validate_sha256_path_segment, verify_request_api_auth,
-    verify_ws_upgrade_auth, with_response_cors_origin,
+    handle_tona_command_with_parsed, handle_tona_compile, handle_tona_completions,
+    handle_tona_render, header_str, is_reserved_api_or_ws_path, json_response,
+    read_request_body_bytes, read_request_body_string, too_many_requests_response,
+    try_parse_json_dto, unauthorized_response, validate_sha256_path_segment,
+    verify_request_api_auth, verify_ws_upgrade_auth, with_response_cors_origin,
 };
 
 /// Fixed concurrency bound for HTTP request worker tasks (`M22.1`).
@@ -235,6 +235,7 @@ impl ServerWorkerState {
         let Ok(_worker_permit) = Arc::clone(&self.worker_semaphore).acquire_owned().await else {
             return cors_error_response(allowed_origin.as_deref(), "Server shutting down", 503);
         };
+        let err_origin = allowed_origin.clone();
         match tokio::task::spawn_blocking(move || {
             with_response_cors_origin(allowed_origin.as_deref(), || {
                 with_server_plugin_sandbox(work)
@@ -245,12 +246,7 @@ impl ServerWorkerState {
             Ok(resp) => resp,
             Err(err) => {
                 eprintln!("[tona_server] Worker task panicked: {err}");
-                json_response(
-                    &ServerSimpleErrorResponse {
-                        error: "Internal Server Error",
-                    },
-                    500,
-                )
+                cors_error_response(err_origin.as_deref(), "Internal Server Error", 500)
             }
         }
     }
@@ -572,9 +568,10 @@ async fn dispatch_standard_http_route(
                 Ok(b) => b,
                 Err(resp) => return *resp,
             };
-            let is_render_cmd =
-                try_parse_json_dto::<tonalang::ffi::StudioBridgeRequest>(&text_body)
-                    .is_some_and(|cmd| cmd.is_server_rate_limited_render_command());
+            let parsed_cmd = try_parse_json_dto::<tonalang::ffi::StudioBridgeRequest>(&text_body);
+            let is_render_cmd = parsed_cmd.as_ref().is_some_and(
+                tonalang::ffi::StudioBridgeRequest::is_server_rate_limited_render_command,
+            );
             let render_permit = if is_render_cmd {
                 match state.acquire_render_permit(
                     client_ip,
@@ -591,7 +588,7 @@ async fn dispatch_standard_http_route(
             state
                 .run_with_agent_ctx(allowed_origin, move |ctx| {
                     let _held_render_permit = render_permit;
-                    handle_tona_command(&headers, &query, &text_body, ctx)
+                    handle_tona_command_with_parsed(&headers, &query, &text_body, parsed_cmd, ctx)
                 })
                 .await
         }

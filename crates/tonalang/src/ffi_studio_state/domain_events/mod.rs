@@ -1,5 +1,7 @@
+pub mod access_policy;
 pub mod payloads;
 
+pub use access_policy::DomainEventTrackTargets;
 pub use payloads::*;
 use serde::{Deserialize, Serialize};
 
