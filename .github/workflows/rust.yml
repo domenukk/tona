@@ -246,7 +246,7 @@ jobs:
       - name: Run tests (tonalang)
         run: |
           cargo test -j 4 -p tonalang --lib --bins -- --test-threads=2
-          cargo test -j 4 -p tonalang --tests -- --test-threads=2
+          python3 scripts/run_tonalang_tests_batched.py --package tonalang --batch-size 25 --jobs 4 --test-threads 2
           cargo clean -p tonalang
           df -h /
 
@@ -766,11 +766,12 @@ jobs:
           rm -rf target/release
           df -h .
 
-      - name: Run tona-studio-native and m37_2 synthetic guards on Windows
+      - name: Run tona-studio-native, video FFI, and m37_2 synthetic guards on Windows
         run: |
           cargo test -j 4 -p tona-studio-native --lib --test native_push_test --test m37_1b_persistence_error_and_ui_session_test -- --test-threads=2
           cargo test -j 4 -p tona-studio-native --test m37_2_whole_repo_artifact_freshness_test guards_reject_synthetic_custom_section_byte_drift_and_stale_mtime -- --test-threads=2
-          cargo clean -p tona-studio-native
+          cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture
+          cargo clean -p tona-studio-native -p tonalang
           mkdir -p target/debug
           cp target/ffi_dlls/*.dll target/debug/
           rm -rf target/ffi_dlls
@@ -815,6 +816,7 @@ jobs:
         run: |
           flutter pub get
           flutter analyze --no-pub --no-fatal-infos --fatal-warnings
+          flutter test --no-pub -v --timeout=180s test/m55_video_stage_test.dart
           flutter test --no-pub --concurrency=2 --timeout=180s --reporter=expanded
 
       - name: Build release Windows Tona

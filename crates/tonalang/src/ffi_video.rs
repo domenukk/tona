@@ -171,6 +171,64 @@ pub(crate) fn handle_export_video(
     }
 }
 
+#[cfg(all(feature = "video", target_os = "windows"))]
+fn run_on_windows_video_stack<T, F>(f: F) -> Result<T, String>
+where
+    T: Send + 'static,
+    F: FnOnce() -> T + Send + 'static,
+{
+    use std::sync::{Mutex, OnceLock, mpsc};
+
+    const WINDOWS_VIDEO_STACK_BYTES: usize = 8 * 1024 * 1024;
+    type VideoTask = Box<dyn FnOnce() + Send + 'static>;
+
+    static WORKER_TX: OnceLock<Result<Mutex<mpsc::Sender<VideoTask>>, String>> = OnceLock::new();
+
+    let tx_lock = WORKER_TX.get_or_init(|| {
+        let (tx, rx) = mpsc::channel::<VideoTask>();
+        std::thread::Builder::new()
+            .name(String::from("tona-video-win-worker"))
+            .stack_size(WINDOWS_VIDEO_STACK_BYTES)
+            .spawn(move || {
+                while let Ok(task) = rx.recv() {
+                    task();
+                }
+            })
+            .map(|_| Mutex::new(tx))
+            .map_err(|err| format!("failed to spawn Windows video worker thread: {err}"))
+    });
+
+    let tx = match tx_lock {
+        Ok(mutex) => mutex
+            .lock()
+            .map_err(|err| format!("Windows video worker lock poisoned: {err}"))?,
+        Err(msg) => return Err(msg.clone()),
+    };
+
+    let (res_tx, res_rx) = mpsc::sync_channel::<Result<T, String>>(1);
+    let task: VideoTask = Box::new(move || {
+        let outcome =
+            std::panic::catch_unwind(std::panic::AssertUnwindSafe(f)).map_err(|payload| {
+                if let Some(s) = payload.downcast_ref::<&str>() {
+                    format!("Windows video worker panicked: {s}")
+                } else if let Some(s) = payload.downcast_ref::<String>() {
+                    format!("Windows video worker panicked: {s}")
+                } else {
+                    String::from("Windows video worker panicked with unknown payload")
+                }
+            });
+        if let Err(err) = res_tx.send(outcome) {
+            tracing::debug!("Windows video worker caller dropped before result delivery: {err}");
+        }
+    });
+    tx.send(task)
+        .map_err(|err| format!("Windows video worker exited unexpectedly: {err}"))?;
+    drop(tx);
+    res_rx
+        .recv()
+        .map_err(|err| format!("Windows video worker terminated before replying: {err}"))?
+}
+
 #[cfg(all(feature = "video", not(target_arch = "wasm32")))]
 pub(crate) fn handle_render_video_stage_frame(
     state: &mut StudioInnerState,
@@ -203,7 +261,18 @@ pub(crate) fn handle_render_video_stage_frame(
             fps: 30.0,
             preset,
         };
-        match tona_video::GpuVideoRenderer::new(render_config) {
+        #[cfg(target_os = "windows")]
+        let init_res = match run_on_windows_video_stack(move || {
+            tona_video::GpuVideoRenderer::new(render_config)
+        }) {
+            Ok(inner) => inner.map_err(|err| err.to_string()),
+            Err(worker_err) => Err(worker_err),
+        };
+        #[cfg(not(target_os = "windows"))]
+        let init_res =
+            tona_video::GpuVideoRenderer::new(render_config).map_err(|err| err.to_string());
+
+        match init_res {
             Ok(r) => state.live_gpu_renderer = Some(r),
             Err(err) => {
                 return StudioBridgeResponse::Error {
@@ -213,11 +282,11 @@ pub(crate) fn handle_render_video_stage_frame(
         }
     }
 
-    let Some(gpu_renderer) = state.live_gpu_renderer.as_mut() else {
+    if state.live_gpu_renderer.is_none() {
         return StudioBridgeResponse::Error {
             message: String::from("GPU video renderer is unavailable"),
         };
-    };
+    }
 
     // 2. Obtain VisualFrameUniforms from audio engine's VideoOutNode if present; otherwise fallback to telemetry.
     let mut uniforms = VisualFrameUniforms::default();
@@ -387,10 +456,49 @@ pub(crate) fn handle_render_video_stage_frame(
     uniforms.frame_index = state.video_dispatch_count as u32;
 
     let mut frame_buf = tona_video::RenderedVideoFrame::new(width, height);
-    if let Err(err) = gpu_renderer.render_frame_rgba_into(&uniforms, &mut frame_buf) {
-        return StudioBridgeResponse::Error {
-            message: format!("Failed to render GPU video frame: {err}"),
+    #[cfg(target_os = "windows")]
+    {
+        let Some(mut gpu_renderer) = state.live_gpu_renderer.take() else {
+            return StudioBridgeResponse::Error {
+                message: String::from("GPU video renderer is unavailable"),
+            };
         };
+        let render_outcome = run_on_windows_video_stack(move || {
+            let res = gpu_renderer
+                .render_frame_rgba_into(&uniforms, &mut frame_buf)
+                .map_err(|err| err.to_string());
+            (gpu_renderer, frame_buf, res)
+        });
+        match render_outcome {
+            Ok((gpu_renderer, rendered_buf, Ok(()))) => {
+                state.live_gpu_renderer = Some(gpu_renderer);
+                frame_buf = rendered_buf;
+            }
+            Ok((gpu_renderer, _rendered_buf, Err(err))) => {
+                state.live_gpu_renderer = Some(gpu_renderer);
+                return StudioBridgeResponse::Error {
+                    message: format!("Failed to render GPU video frame: {err}"),
+                };
+            }
+            Err(worker_err) => {
+                return StudioBridgeResponse::Error {
+                    message: format!("Failed to render GPU video frame: {worker_err}"),
+                };
+            }
+        }
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let Some(gpu_renderer) = state.live_gpu_renderer.as_mut() else {
+            return StudioBridgeResponse::Error {
+                message: String::from("GPU video renderer is unavailable"),
+            };
+        };
+        if let Err(err) = gpu_renderer.render_frame_rgba_into(&uniforms, &mut frame_buf) {
+            return StudioBridgeResponse::Error {
+                message: format!("Failed to render GPU video frame: {err}"),
+            };
+        }
     }
 
     state.video_subsystem_enabled = true;

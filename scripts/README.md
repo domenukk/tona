@@ -16,6 +16,7 @@ Python utilities used for repository hygiene checks, audio QA, documentation syn
 - **`verify_release_packages.py`**: Verifies self-contained crates.io packaging across all 14 publishable crates.
 - **`publish_crates.py`**: Publishes all 14 publishable workspace crates to `crates.io` step by step in topological wave order with isolated `target/publish-staging` cleanup between crates, free-disk guards, sparse-index visibility polling, and automatic HTTP `429` retry handling (`just publish`).
 - **`cgroup_run.py`** / **`cgroup_run.sh`**: Runs a command inside a memory-bounded sandbox (`systemd-run` cgroup `MemoryMax`, with fallbacks) to prevent system-wide OOM; used by the `Justfile` sandbox prefix.
+- **`run_tonalang_tests_batched.py`**: Discovers Cargo integration test targets via `cargo metadata` and runs them in disk-bounded batches, pruning completed test binaries from `target/debug/deps/` between batches while preserving shared `.rlib` caches.
 - **`format_json.py`**: Canonically re-indents and key-sorts `assets/presets/*.json` (`just` formatting helper).
 
 ## Hygiene, Audio QA & Verification
