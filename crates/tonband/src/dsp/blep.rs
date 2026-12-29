@@ -198,6 +198,25 @@ pub fn poly_blep_u32(phase: u32, inc: u32, inc_x2: u32) -> f32 {
     t * t + t + t + 1.0
 }
 
+/// Two-point quadratic `PolyBLEP` residual on a 32-bit wrapping phase accumulator using a
+/// caller-precomputed reciprocal `inv_inc = 1.0 / (inc as f32)`.
+///
+/// Eliminates per-edge floating-point divisions (`vdiv.f32`) inside hot unison and polyphonic
+/// oscillator loops on bare-metal MCUs while remaining bit-near-identical to [`poly_blep_u32`].
+#[inline(always)]
+#[must_use]
+pub fn poly_blep_u32_inv(phase: u32, inc: u32, inc_x2: u32, inv_inc: f32) -> f32 {
+    if inc == 0 || phase.wrapping_add(inc) >= inc_x2 {
+        return 0.0;
+    }
+    if phase < inc {
+        let t = phase as f32 * inv_inc;
+        return t + t - t * t - 1.0;
+    }
+    let t = -(0_u32.wrapping_sub(phase) as f32) * inv_inc;
+    t * t + t + t + 1.0
+}
+
 /// Classic two-point quadratic `PolyBLEP` residual for high pitches (`0.125 < dt < 0.5`) or
 /// narrow pulse widths where the `±4`-sample septic window would overlap adjacent edges.
 #[inline]
@@ -455,17 +474,25 @@ mod tests {
         let dt = 0.01_f32;
         let inc = (dt * 4_294_967_296.0) as u32;
         let inc_x2 = inc << 1;
+        let inv_inc = 1.0 / inc as f32;
         assert_eq!(poly_blep_u32(0x8000_0000, inc, inc_x2), 0.0);
         assert_eq!(poly_blep_u32(0, 0, 0), 0.0);
+        assert_eq!(poly_blep_u32_inv(0x8000_0000, inc, inc_x2, inv_inc), 0.0);
+        assert_eq!(poly_blep_u32_inv(0, 0, 0, 0.0), 0.0);
         for &t in &[
             0.001_f32, 0.0025, 0.005, 0.009, 0.25, 0.5, 0.991, 0.995, 0.999,
         ] {
             let phase = (f64::from(t) * 4_294_967_296.0) as u32;
             let got = poly_blep_u32(phase, inc, inc_x2);
+            let got_inv = poly_blep_u32_inv(phase, inc, inc_x2, inv_inc);
             let want = two_point_bipolar_blep(t, dt);
             assert!(
                 (got - want).abs() < 1e-4,
                 "poly_blep_u32(t={t}): got {got}, want {want}"
+            );
+            assert!(
+                (got_inv - got).abs() < 1e-6,
+                "poly_blep_u32_inv(t={t}): got {got_inv}, div {got}"
             );
         }
     }

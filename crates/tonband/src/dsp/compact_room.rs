@@ -188,6 +188,22 @@ impl<const N: usize> CompactPingPongDelay<N> {
         Self::interp_pair(lines, i, j, frac)
     }
 
+    #[inline(always)]
+    fn split_disjoint_slices(
+        buf: &mut [i16; N],
+        ri: usize,
+        w: usize,
+        n: usize,
+    ) -> (&[i16], &mut [i16]) {
+        if ri < w {
+            let (before_w, from_w) = buf.split_at_mut(w);
+            (&before_w[ri..=(ri + n)], &mut from_w[..n])
+        } else {
+            let (before_ri, from_ri) = buf.split_at_mut(ri);
+            (&from_ri[..=n], &mut before_ri[w..w + n])
+        }
+    }
+
     /// Processes a stereo send block in place: `l`/`r` contain send inputs on entry and
     /// receive wet echo returns on exit (avoids extra scratch buffers on small MCUs).
     #[inline(always)]
@@ -211,44 +227,96 @@ impl<const N: usize> CompactPingPongDelay<N> {
 
         let mut cur = Self::clamp_delay(self.cur_delay);
         let mut w = self.write_idx;
+        if w >= N {
+            w = 0;
+        }
         let [mut lp0, mut lp1] = self.lp;
 
         let steady = (cur - target).abs() < DELAY_GLIDE_SNAP;
         if steady {
             cur = target;
-        }
-        let mut pos = w as f32 - cur;
-        if pos < 0.0 {
-            pos += N as f32;
-        }
-        let mut ri = (pos as usize).min(N - 1);
-        let frac = pos - ri as f32;
-
-        for i in 0..n {
-            let xl = l[i];
-            let xr = r[i];
-            let CompactStereoSample { l: dl, r: dr } = if steady {
-                let rj = if ri + 1 >= N { 0 } else { ri + 1 };
-                let pair = Self::interp_pair(lines, ri, rj, frac);
-                ri = rj;
-                pair
-            } else {
-                cur += (target - cur) * glide;
-                Self::read_pair(lines, w, cur)
-            };
-            lp0 += (dl - lp0) * one_m_dmp;
-            lp1 += (dr - lp1) * one_m_dmp;
-            let mono = xl * HALF_MONO_SCALE + xr * HALF_MONO_SCALE;
-            let wl = pp * (mono + fb * lp1) + one_m_pp * (xl + fb * lp0);
-            let wr = pp * (fb * lp0) + one_m_pp * (xr + fb * lp1);
-            lines.l[w] = to_i16_sat(wl);
-            lines.r[w] = to_i16_sat(wr);
-            w += 1;
-            if w >= N {
-                w = 0;
+            let mut pos = w as f32 - cur;
+            if pos < 0.0 {
+                pos += N as f32;
             }
-            l[i] = dl;
-            r[i] = dr;
+            let mut ri = (pos as usize).min(N - 1);
+            let frac = pos - ri as f32;
+
+            // Fast non-wrapping disjoint path (>99% of steady blocks): single upfront slice
+            // check, zero per-sample bounds checks or ring wrap branches.
+            let disjoint = ri + n < N && w + n <= N && (ri + n < w || w + n <= ri);
+            if disjoint {
+                let (rd_l, wr_l) = Self::split_disjoint_slices(&mut lines.l, ri, w, n);
+                let (rd_r, wr_r) = Self::split_disjoint_slices(&mut lines.r, ri, w, n);
+                for (((sl, sr), (pair_l, pair_r)), (dst_l, dst_r)) in l[..n]
+                    .iter_mut()
+                    .zip(&mut r[..n])
+                    .zip(rd_l.windows(2).zip(rd_r.windows(2)))
+                    .zip(wr_l.iter_mut().zip(wr_r.iter_mut()))
+                {
+                    let xl = *sl;
+                    let xr = *sr;
+                    let al = f32::from(pair_l[0]);
+                    let ar = f32::from(pair_r[0]);
+                    let dl = (al + frac * (f32::from(pair_l[1]) - al)) * INV_I16_FULL_SCALE;
+                    let dr = (ar + frac * (f32::from(pair_r[1]) - ar)) * INV_I16_FULL_SCALE;
+                    lp0 += (dl - lp0) * one_m_dmp;
+                    lp1 += (dr - lp1) * one_m_dmp;
+                    let mono = xl * HALF_MONO_SCALE + xr * HALF_MONO_SCALE;
+                    let wl = pp * (mono + fb * lp1) + one_m_pp * (xl + fb * lp0);
+                    let wr = pp * (fb * lp0) + one_m_pp * (xr + fb * lp1);
+                    *dst_l = to_i16_sat(wl);
+                    *dst_r = to_i16_sat(wr);
+                    *sl = dl;
+                    *sr = dr;
+                }
+                w += n;
+                if w >= N {
+                    w = 0;
+                }
+            } else {
+                for (sl, sr) in l[..n].iter_mut().zip(&mut r[..n]) {
+                    let xl = *sl;
+                    let xr = *sr;
+                    let rj = if ri + 1 >= N { 0 } else { ri + 1 };
+                    let CompactStereoSample { l: dl, r: dr } =
+                        Self::interp_pair(lines, ri, rj, frac);
+                    ri = rj;
+                    lp0 += (dl - lp0) * one_m_dmp;
+                    lp1 += (dr - lp1) * one_m_dmp;
+                    let mono = xl * HALF_MONO_SCALE + xr * HALF_MONO_SCALE;
+                    let wl = pp * (mono + fb * lp1) + one_m_pp * (xl + fb * lp0);
+                    let wr = pp * (fb * lp0) + one_m_pp * (xr + fb * lp1);
+                    lines.l[w] = to_i16_sat(wl);
+                    lines.r[w] = to_i16_sat(wr);
+                    w += 1;
+                    if w >= N {
+                        w = 0;
+                    }
+                    *sl = dl;
+                    *sr = dr;
+                }
+            }
+        } else {
+            for (sl, sr) in l[..n].iter_mut().zip(&mut r[..n]) {
+                let xl = *sl;
+                let xr = *sr;
+                cur += (target - cur) * glide;
+                let CompactStereoSample { l: dl, r: dr } = Self::read_pair(lines, w, cur);
+                lp0 += (dl - lp0) * one_m_dmp;
+                lp1 += (dr - lp1) * one_m_dmp;
+                let mono = xl * HALF_MONO_SCALE + xr * HALF_MONO_SCALE;
+                let wl = pp * (mono + fb * lp1) + one_m_pp * (xl + fb * lp0);
+                let wr = pp * (fb * lp0) + one_m_pp * (xr + fb * lp1);
+                lines.l[w] = to_i16_sat(wl);
+                lines.r[w] = to_i16_sat(wr);
+                w += 1;
+                if w >= N {
+                    w = 0;
+                }
+                *sl = dl;
+                *sr = dr;
+            }
         }
         self.cur_delay = cur;
         self.write_idx = w;
@@ -696,20 +764,39 @@ impl CompactPlateReverb {
                     .process_scaled_block(&sm[o..o + len], HALF_MONO_SCALE, &mut x24[..half]);
             } else if hq {
                 let mut down = self.down;
-                for (k, x) in x24[..half].iter_mut().enumerate() {
-                    let even = cl[2 * k] + cr[2 * k];
-                    let odd = cl[2 * k + 1] + cr[2 * k + 1];
+                for ((pl, pr), x) in cl
+                    .as_chunks::<2>()
+                    .0
+                    .iter()
+                    .zip(cr.as_chunks::<2>().0.iter())
+                    .zip(&mut x24[..half])
+                {
+                    let even = pl[0] + pr[0];
+                    let odd = pl[1] + pr[1];
                     *x = down.process_scaled(even, odd, HALF_MONO_SCALE);
                 }
                 self.down = down;
             } else {
                 const QUARTER_SUM_SCALE: f32 = 0.25;
-                for (k, x) in x24[..half].iter_mut().enumerate() {
-                    let (even, odd) = match src_mono {
-                        Some(sm) => (sm[o + 2 * k], sm[o + 2 * k + 1]),
-                        None => (cl[2 * k] + cr[2 * k], cl[2 * k + 1] + cr[2 * k + 1]),
-                    };
-                    *x = QUARTER_SUM_SCALE * (even + odd);
+                if let Some(sm) = src_mono {
+                    for (pair, x) in sm[o..o + len]
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(&mut x24[..half])
+                    {
+                        *x = QUARTER_SUM_SCALE * (pair[0] + pair[1]);
+                    }
+                } else {
+                    for ((pl, pr), x) in cl
+                        .as_chunks::<2>()
+                        .0
+                        .iter()
+                        .zip(cr.as_chunks::<2>().0.iter())
+                        .zip(&mut x24[..half])
+                    {
+                        *x = QUARTER_SUM_SCALE * (pl[0] + pr[0] + pl[1] + pr[1]);
+                    }
                 }
             }
 
@@ -747,12 +834,17 @@ impl CompactPlateReverb {
             } else {
                 let [mut pyl, mut pyr] = self.classic_prev_y;
                 let half_wet = HALF_MONO_SCALE * wet;
-                for k in 0..half {
-                    let (i, a, b) = (2 * k, yl[k], yr[k]);
-                    cl[i] = cl[i] * dry + (pyl + a) * half_wet;
-                    cr[i] = cr[i] * dry + (pyr + b) * half_wet;
-                    cl[i + 1] = cl[i + 1] * dry + a * wet;
-                    cr[i + 1] = cr[i + 1] * dry + b * wet;
+                for ((pl, pr), (&a, &b)) in cl
+                    .as_chunks_mut::<2>()
+                    .0
+                    .iter_mut()
+                    .zip(cr.as_chunks_mut::<2>().0.iter_mut())
+                    .zip(yl[..half].iter().zip(&yr[..half]))
+                {
+                    pl[0] = pl[0] * dry + (pyl + a) * half_wet;
+                    pr[0] = pr[0] * dry + (pyr + b) * half_wet;
+                    pl[1] = pl[1] * dry + a * wet;
+                    pr[1] = pr[1] * dry + b * wet;
                     pyl = a;
                     pyr = b;
                 }
@@ -784,7 +876,7 @@ impl CompactPlateReverb {
         let [mut last0, mut last1] = self.last;
         let [mut dm0, mut dm1] = self.dmp;
         let mut t = self.n;
-        for (k, &xin) in x24.iter().enumerate() {
+        for ((&xin, dst_l), dst_r) in x24.iter().zip(yl.iter_mut()).zip(yr.iter_mut()) {
             wr(&mut rv.pre, t, xin);
             let x = rd(&rv.pre, t, pre_d);
             lp += (x - lp) * INPUT_BW_ALPHA;
@@ -806,12 +898,12 @@ impl CompactPlateReverb {
             last0 = rd(&rv.d2[0], t, D2L);
             last1 = rd(&rv.d2[1], t, D2R);
 
-            yl[k] = rd(&rv.d1[1], t, TAP_L0) + rd(&rv.d1[1], t, TAP_L1) - rd(&rv.a2r, t, TAP_L2)
+            *dst_l = rd(&rv.d1[1], t, TAP_L0) + rd(&rv.d1[1], t, TAP_L1) - rd(&rv.a2r, t, TAP_L2)
                 + rd(&rv.d2[1], t, TAP_L3)
                 - rd(&rv.d1[0], t, TAP_L4)
                 - rd(&rv.a2l, t, TAP_L5)
                 - rd(&rv.d2[0], t, TAP_L6);
-            yr[k] = rd(&rv.d1[0], t, TAP_R0) + rd(&rv.d1[0], t, TAP_R1) - rd(&rv.a2l, t, TAP_R2)
+            *dst_r = rd(&rv.d1[0], t, TAP_R0) + rd(&rv.d1[0], t, TAP_R1) - rd(&rv.a2l, t, TAP_R2)
                 + rd(&rv.d2[0], t, TAP_R3)
                 - rd(&rv.d1[1], t, TAP_R4)
                 - rd(&rv.a2r, t, TAP_R5)
@@ -974,6 +1066,58 @@ mod tests {
             // Tail past short_mono.len() must stay untouched.
             assert!(l[32..].iter().all(|&s| s == 0.0));
             assert!(r[32..].iter().all(|&s| s == 0.0));
+        }
+    }
+
+    #[test]
+    fn test_compact_ping_pong_delay_disjoint_and_wrap_match_sample_by_sample() {
+        const N: usize = 512;
+        for delay_samples in [37.25_f32, 160.5_f32, 311.75_f32] {
+            let params = CompactPingPongParams {
+                delay_samples,
+                feedback: 0.58,
+                damping: 0.27,
+                ping_pong: 0.85,
+                glide_coeff: 0.0005,
+            };
+            let mut lines_blk = CompactDelayLines::<N>::new_zeroed_box();
+            let mut dly_blk = CompactPingPongDelay::<N>::new(delay_samples);
+            let mut lines_ref = CompactDelayLines::<N>::new_zeroed_box();
+            let mut dly_ref = CompactPingPongDelay::<N>::new(delay_samples);
+
+            // Process 16 blocks of 128 samples (> 4 full ring wraps) exercising
+            // ri < w, w < ri, wrap-around boundaries, and short-delay overlap.
+            for blk in 0..16u32 {
+                let mut l_blk = [0.0f32; 128];
+                let mut r_blk = [0.0f32; 128];
+                for i in 0..128 {
+                    let t = (blk * 128 + i as u32) as f32;
+                    l_blk[i] = (t * 0.031).sin() * 0.4;
+                    r_blk[i] = (t * 0.047).cos() * 0.35;
+                }
+                let mut l_ref = l_blk;
+                let mut r_ref = r_blk;
+
+                dly_blk.process_send_in_place(&mut lines_blk, &mut l_blk, &mut r_blk, params);
+                for i in 0..128 {
+                    dly_ref.process_send_in_place(
+                        &mut lines_ref,
+                        &mut l_ref[i..=i],
+                        &mut r_ref[i..=i],
+                        params,
+                    );
+                }
+                for i in 0..128 {
+                    assert!(
+                        (l_blk[i] - l_ref[i]).abs() <= 1e-6 && (r_blk[i] - r_ref[i]).abs() <= 1e-6,
+                        "delay={delay_samples} blk={blk} i={i}: blk=({},{}) ref=({},{})",
+                        l_blk[i],
+                        r_blk[i],
+                        l_ref[i],
+                        r_ref[i]
+                    );
+                }
+            }
         }
     }
 }

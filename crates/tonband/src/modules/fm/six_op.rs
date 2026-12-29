@@ -584,7 +584,50 @@ impl Default for SixOpVoiceState {
     }
 }
 
+struct ModOpStep {
+    step: u32,
+    da: f32,
+    has_fb: bool,
+    fb_half: f32,
+}
+
 impl SixOpVoiceState {
+    #[inline(always)]
+    fn render_mod_op<F: Fn(u32) -> f32>(
+        yk: &mut [f32],
+        mod_src: &[f32],
+        phase: &mut u32,
+        amp: &mut f32,
+        fb: &mut [f32; 2],
+        cfg: ModOpStep,
+        sin_u32: &F,
+    ) {
+        let mut p = *phase;
+        let mut a = *amp;
+        if cfg.has_fb {
+            let [mut fb1, mut fb2] = *fb;
+            for (v, &mn) in yk.iter_mut().zip(mod_src) {
+                p = p.wrapping_add(cfg.step);
+                let dev = mn * MOD_CYCLES + (fb1 + fb2) * cfg.fb_half;
+                a += cfg.da;
+                let o = sin_u32(p.wrapping_add(((dev * PHASE_DEV_SCALE) as i32 as u32) << 8)) * a;
+                fb2 = fb1;
+                fb1 = o;
+                *v = o;
+            }
+            *fb = [fb1, fb2];
+        } else {
+            const MOD_DEV_SCALE: f32 = MOD_CYCLES * PHASE_DEV_SCALE;
+            for (v, &mn) in yk.iter_mut().zip(mod_src) {
+                p = p.wrapping_add(cfg.step);
+                a += cfg.da;
+                *v = sin_u32(p.wrapping_add(((mn * MOD_DEV_SCALE) as i32 as u32) << 8)) * a;
+            }
+        }
+        *phase = p;
+        *amp = a;
+    }
+
     /// Creates an idle voice ready for [`Self::note_on`].
     #[inline]
     #[must_use]
@@ -730,7 +773,11 @@ impl SixOpVoiceState {
         let mut amp = [0.0f32; SIX_OP_COUNT];
         let mut live = 0u8;
         let mut sounding = false;
-        let inv_len = 1.0 / len as f32;
+        let inv_len = if len == SIX_OP_SUB_BLOCK {
+            1.0 / SIX_OP_SUB_BLOCK as f32
+        } else {
+            1.0 / len as f32
+        };
 
         for k in 0..SIX_OP_COUNT {
             let oc = &params.ops[k];
@@ -813,6 +860,37 @@ impl SixOpVoiceState {
                     ph[k] = p;
                     continue;
                 }
+                let mod_cfg = ModOpStep {
+                    step,
+                    da,
+                    has_fb: k == fb_dst && fb_half != 0.0,
+                    fb_half,
+                };
+                if mod_mask.is_power_of_two() {
+                    let j = (mod_mask.trailing_zeros() as usize).min(SIX_OP_COUNT - 1);
+                    if j != k {
+                        let (mod_src, yk) = if j > k {
+                            let (lo, hi) = y.split_at_mut(j);
+                            (&hi[0][..len], &mut lo[k][..len])
+                        } else {
+                            let (lo, hi) = y.split_at_mut(k);
+                            (&lo[j][..len], &mut hi[0][..len])
+                        };
+                        let mut fb_pair = [fb1, fb2];
+                        Self::render_mod_op(
+                            yk,
+                            mod_src,
+                            &mut p,
+                            &mut a,
+                            &mut fb_pair,
+                            mod_cfg,
+                            sin_u32,
+                        );
+                        [fb1, fb2] = fb_pair;
+                        ph[k] = p;
+                        continue;
+                    }
+                }
                 let mut m = [0.0f32; SIX_OP_SUB_BLOCK];
                 let mut mm = mod_mask;
                 while mm != 0 {
@@ -822,27 +900,17 @@ impl SixOpVoiceState {
                     }
                     mm &= mm - 1;
                 }
-                let yk = &mut y[k][..len];
-                if k == fb_dst && fb_half != 0.0 {
-                    for (v, &mn) in yk.iter_mut().zip(&m[..len]) {
-                        p = p.wrapping_add(step);
-                        let dev = mn * MOD_CYCLES + (fb1 + fb2) * fb_half;
-                        a += da;
-                        let o =
-                            sin_u32(p.wrapping_add(((dev * PHASE_DEV_SCALE) as i32 as u32) << 8))
-                                * a;
-                        fb2 = fb1;
-                        fb1 = o;
-                        *v = o;
-                    }
-                } else {
-                    const MOD_DEV_SCALE: f32 = MOD_CYCLES * PHASE_DEV_SCALE;
-                    for (v, &mn) in yk.iter_mut().zip(&m[..len]) {
-                        p = p.wrapping_add(step);
-                        a += da;
-                        *v = sin_u32(p.wrapping_add(((mn * MOD_DEV_SCALE) as i32 as u32) << 8)) * a;
-                    }
-                }
+                let mut fb_pair = [fb1, fb2];
+                Self::render_mod_op(
+                    &mut y[k][..len],
+                    &m[..len],
+                    &mut p,
+                    &mut a,
+                    &mut fb_pair,
+                    mod_cfg,
+                    sin_u32,
+                );
+                [fb1, fb2] = fb_pair;
                 ph[k] = p;
             }
             let mut cm = car;
