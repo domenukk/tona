@@ -407,6 +407,18 @@ impl AuNode {
             return;
         };
 
+        if host.is_bypassed() || host.is_crashed() || host.is_hung() {
+            self.cached_latency = 0;
+            self.cached_tail = 0;
+            self.rpc_tx = None;
+            self.rpc_rx = None;
+            let out_buf = inputs
+                .audio_in
+                .unwrap_or_else(|| pool.get_audio_buffer_zeroed(frames, context.channels.max(1)));
+            outputs.set_audio_out(out_buf, pool);
+            return;
+        }
+
         let channels = inputs
             .audio_in
             .as_ref()

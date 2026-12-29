@@ -706,11 +706,13 @@ jobs:
 
       - name: Analyze and test Windows Tona
         if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
+        env:
+          TONA_VIDEO_BACKEND: wgpu
         working-directory: tona/tona
         run: |
           flutter pub get
           flutter analyze --no-pub --no-fatal-infos --fatal-warnings
-          flutter test --concurrency=2 --timeout=180s --reporter=expanded
+          flutter test --concurrency=1 --timeout=180s --reporter=expanded
 
       - name: Build release Windows Tona
         if: matrix.os == 'windows-latest' && matrix.part == 'flutter'
