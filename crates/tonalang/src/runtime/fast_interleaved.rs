@@ -75,7 +75,7 @@ impl AudioRuntime {
             let sample_start = offset * STEREO_CHANNELS;
             let sample_end = (offset + pass_frames) * STEREO_CHANNELS;
             let dst = &mut interleaved_out[sample_start..sample_end];
-            if self.embedded_context {
+            if self.embedded_context && !self.enable_scope {
                 self.context.process_block_direct(dst);
             } else {
                 Self::process_slice_retaining_mixer_track_buffers(

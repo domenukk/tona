@@ -187,7 +187,7 @@ impl ActiveCollabSession {
         };
         let sha256_hex = compute_sha256_hex(&source);
         let lens = extract_document_lens(&source);
-        let mut runtime = AudioRuntime::new(SERVER_AUDIO_SAMPLE_RATE);
+        let mut runtime = AudioRuntime::new_compact_with_telemetry(SERVER_AUDIO_SAMPLE_RATE);
         if let Some(graph) = compile(&source).graph {
             runtime.load_graph(graph, false);
         }
@@ -249,7 +249,7 @@ impl ActiveCollabSession {
     pub(super) fn from_record(record: SessionSnapshotRecord) -> Self {
         let init_files = record.files();
         let lens = extract_document_lens(&record.source);
-        let mut runtime = AudioRuntime::new(SERVER_AUDIO_SAMPLE_RATE);
+        let mut runtime = AudioRuntime::new_compact_with_telemetry(SERVER_AUDIO_SAMPLE_RATE);
         if let Some(graph) = compile(&record.source).graph {
             runtime.load_graph(graph, false);
         }

@@ -257,11 +257,11 @@ pub struct ModulationParamBinding {
 }
 
 impl AudioRuntime {
-    fn new_with_telemetry(sample_rate: f32, enable_telemetry: bool) -> Self {
-        let context = if enable_telemetry {
-            OfflineRenderContext::new(f64::from(sample_rate), STEREO_CHANNELS)
-        } else {
+    fn new_with_config(sample_rate: f32, enable_telemetry: bool, compact_context: bool) -> Self {
+        let context = if compact_context {
             OfflineRenderContext::new_embedded(f64::from(sample_rate), STEREO_CHANNELS)
+        } else {
+            OfflineRenderContext::new(f64::from(sample_rate), STEREO_CHANNELS)
         };
         let metronome =
             MetronomeClickGenerator::with_config(sample_rate, DEFAULT_BPM, 4, 4, 0.0, false, 0);
@@ -304,7 +304,7 @@ impl AudioRuntime {
             enable_spectrum: enable_telemetry,
             enable_scope: enable_telemetry,
             enable_render_timing: enable_telemetry,
-            embedded_context: !enable_telemetry,
+            embedded_context: compact_context,
             sorted_events_cache_sig: (0, 0, u64::MAX),
             sorted_events_has_automate: false,
             sorted_events_has_unexpanded_loops: false,
@@ -351,7 +351,15 @@ impl AudioRuntime {
 
     #[must_use]
     pub fn new(sample_rate: f32) -> Self {
-        Self::new_with_telemetry(sample_rate, true)
+        Self::new_with_config(sample_rate, true, false)
+    }
+
+    /// Creates a compact, single-threaded [`AudioRuntime`] that uses the embedded buffer pool
+    /// (`~250 KiB` vs `~64-150 MiB` desktop) with zero worker threads while keeping studio
+    /// scope/spectrum telemetry buffers enabled (ideal for multi-room collab servers).
+    #[must_use]
+    pub fn new_compact_with_telemetry(sample_rate: f32) -> Self {
+        Self::new_with_config(sample_rate, true, true)
     }
 
     /// Creates a compact, single-threaded [`AudioRuntime`] tailored for embedded game voices and
@@ -360,7 +368,7 @@ impl AudioRuntime {
     /// spectrum FFT, and per-block timing syscalls from birth.
     #[must_use]
     pub fn new_embedded(sample_rate: f32) -> Self {
-        Self::new_with_telemetry(sample_rate, false)
+        Self::new_with_config(sample_rate, false, true)
     }
 
     /// Creates a new [`AudioRuntime`] at `sample_rate` Hz and immediately loads `compiled` into a
@@ -377,7 +385,7 @@ impl AudioRuntime {
     /// enabling zero-copy direct interleaved rendering in [`Self::render_interleaved_into`].
     #[must_use]
     pub fn from_graph_embedded(sample_rate: f32, compiled: CompiledGraph) -> Self {
-        let mut runtime = Self::new_with_telemetry(sample_rate, false);
+        let mut runtime = Self::new_embedded(sample_rate);
         runtime.load_graph(compiled, false);
         runtime
     }

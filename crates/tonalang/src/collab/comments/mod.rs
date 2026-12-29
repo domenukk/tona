@@ -461,8 +461,7 @@ impl CommentThread {
         let sr = sample_rate.max(8_000.0);
         let one_bar_frames = ((4.0 * 60.0 / bpm) * f64::from(sr)).round() as usize;
 
-        let mut rt = crate::runtime::AudioRuntime::new(sr);
-        rt.enable_spectrum = false;
+        let mut rt = crate::runtime::AudioRuntime::new_embedded(sr);
         rt.load_graph(graph, false);
         rt.play();
         rt.seek_to_beat_warm(start_beat, 2.0);
@@ -793,8 +792,7 @@ fn render_2bar_audition_window(
     let bpm = graph.bpm.max(20.0);
     let two_bar_frames = ((8.0 * 60.0 / bpm) * f64::from(sr)).round() as usize;
 
-    let mut rt = crate::runtime::AudioRuntime::new(sr);
-    rt.enable_spectrum = false;
+    let mut rt = crate::runtime::AudioRuntime::new_embedded(sr);
     rt.load_graph(graph, false);
     rt.play();
     let (left, right) = rt.render_cue_solo_block(start_beat.max(0.0), two_bar_frames.max(256));

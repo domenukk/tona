@@ -796,8 +796,9 @@ jobs:
           cargo test -j 4 -p tona-studio-native --test m37_2_whole_repo_artifact_freshness_test guards_reject_synthetic_custom_section_byte_drift_and_stale_mtime -- --test-threads=2
           TONA_VIDEO_TRACE_STAGES=1 cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture
           cargo clean -p tona-studio-native -p tonalang
-          mkdir -p target/debug
+          mkdir -p target/debug target/release
           cp target/ffi_dlls/*.dll target/debug/
+          cp target/ffi_dlls/*.dll target/release/
           rm -rf target/ffi_dlls
           df -h .
 
