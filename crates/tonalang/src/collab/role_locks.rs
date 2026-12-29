@@ -802,6 +802,41 @@ pub struct BridgeFileEditLockCheck<'a> {
 }
 
 impl super::CollabSessionManager {
+    fn with_synced_session_locks<F>(
+        &self,
+        session_hash: &str,
+        label: &str,
+        f: F,
+    ) -> Result<(), String>
+    where
+        F: FnOnce(&ActiveCollabSession) -> Result<(), String>,
+    {
+        let norm_hash = super::normalize_session_hash(session_hash);
+        match self.session_exists(&norm_hash) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            Err(err) => {
+                tracing::warn!(session_hash = %norm_hash, error = %err, "Failed checking session existence for {label}");
+                return Err(format!("Failed verifying session track locks: {err}"));
+            }
+        }
+        let actor_state = self.get_actor(&norm_hash).map(|a| {
+            let g = super::lock_unpoisoned(&a);
+            (g.track_locks().clone(), g.peer_roles().clone())
+        });
+        self.with_session_mut(&norm_hash, |session| {
+            if let Some((ref actor_locks, ref actor_roles)) = actor_state {
+                for (k, v) in actor_locks {
+                    session.track_locks.insert(k.clone(), v.clone());
+                }
+                for (k, v) in actor_roles {
+                    session.peer_roles.insert(k.clone(), *v);
+                }
+            }
+            f(session)
+        })
+    }
+
     /// Validates track locks and `// role_lock:` directives for a single-file span replacement
     /// submitted via HTTP bridge commands (`ApplySurgicalEdit`, `ApplyWorkspaceSurgicalEdit`, etc.).
     ///
@@ -812,34 +847,13 @@ impl super::CollabSessionManager {
         &self,
         req: &BridgeFileEditLockCheck<'_>,
     ) -> Result<(), String> {
-        let norm_hash = super::normalize_session_hash(req.session_hash);
-        match self.session_exists(&norm_hash) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(err) => {
-                tracing::warn!(session_hash = %norm_hash, error = %err, "Failed checking session existence for lock validation");
-                return Ok(());
-            }
-        }
-        let actor_state = self.get_actor(&norm_hash).map(|a| {
-            let g = super::lock_unpoisoned(&a);
-            (g.track_locks().clone(), g.peer_roles().clone())
-        });
         let target_path = if req.rel_path.trim().is_empty() {
             "main.tona"
         } else {
             req.rel_path.trim()
         };
         let peer = req.peer_id.unwrap_or("");
-        self.with_session_mut(&norm_hash, |session| {
-            if let Some((ref actor_locks, ref actor_roles)) = actor_state {
-                for (k, v) in actor_locks {
-                    session.track_locks.insert(k.clone(), v.clone());
-                }
-                for (k, v) in actor_roles {
-                    session.peer_roles.insert(k.clone(), *v);
-                }
-            }
+        self.with_synced_session_locks(req.session_hash, "lock validation", |session| {
             let old_file_source = session.files.get(target_path).cloned().unwrap_or_else(|| {
                 if target_path == "main.tona" {
                     session.source.clone()
@@ -889,29 +903,8 @@ impl super::CollabSessionManager {
         caller_role: Option<SessionRole>,
         next_files: &BTreeMap<String, String>,
     ) -> Result<(), String> {
-        let norm_hash = super::normalize_session_hash(session_hash);
-        match self.session_exists(&norm_hash) {
-            Ok(true) => {}
-            Ok(false) => return Ok(()),
-            Err(err) => {
-                tracing::warn!(session_hash = %norm_hash, error = %err, "Failed checking session existence for multi-file lock validation");
-                return Ok(());
-            }
-        }
-        let actor_state = self.get_actor(&norm_hash).map(|a| {
-            let g = super::lock_unpoisoned(&a);
-            (g.track_locks().clone(), g.peer_roles().clone())
-        });
         let peer = peer_id.unwrap_or("");
-        self.with_session_mut(&norm_hash, |session| {
-            if let Some((ref actor_locks, ref actor_roles)) = actor_state {
-                for (k, v) in actor_locks {
-                    session.track_locks.insert(k.clone(), v.clone());
-                }
-                for (k, v) in actor_roles {
-                    session.peer_roles.insert(k.clone(), *v);
-                }
-            }
+        self.with_synced_session_locks(session_hash, "multi-file lock validation", |session| {
             let prev_files = session.files.clone();
             if let Some(CollabServerEvent::Reject { message, .. }) =
                 check_full_file_diff_track_locks(
@@ -927,6 +920,67 @@ impl super::CollabSessionManager {
             }
             Ok(())
         })
+    }
+
+    /// Validates track locks and in-source `// role_lock:` directives for an explicit set of
+    /// track/lane identifiers mutated by a structured HTTP bridge event.
+    ///
+    /// Strictly read-only when `session_hash` does not yet exist.
+    /// # Errors
+    /// Returns a human-readable rejection reason when any target track is locked or when session
+    /// state cannot be inspected.
+    pub fn check_bridge_tracks_locked(
+        &self,
+        session_hash: &str,
+        peer_id: Option<&str>,
+        caller_role: Option<SessionRole>,
+        track_ids: &[&str],
+        updating_only_role_lock: bool,
+    ) -> Result<(), String> {
+        let mut touched = Vec::new();
+        for &raw in track_ids {
+            let trimmed = raw.trim();
+            if trimmed.is_empty() {
+                continue;
+            }
+            let lane =
+                infer_lane_from_relative_path(trimmed).unwrap_or_else(|| String::from(trimmed));
+            push_unique_track(&mut touched, lane);
+        }
+        if touched.is_empty() {
+            return Ok(());
+        }
+        let peer = peer_id.unwrap_or("");
+        self.with_synced_session_locks(
+            session_hash,
+            "structured track lock validation",
+            |session| {
+                let session_locks = parse_track_role_locks(&session.source);
+                for lane in &touched {
+                    let file_locks = match session.files.get(&format!("tracks/{lane}.tona")) {
+                        Some(src) => parse_track_role_locks(src),
+                        None => Vec::new(),
+                    };
+                    if let Some(CollabServerEvent::Reject { message, .. }) =
+                        check_lanes_against_locks(
+                            &LaneLockCheckContext {
+                                session,
+                                file_locks: &file_locks,
+                                session_locks: &session_locks,
+                                peer_id: peer,
+                                caller_role,
+                                updating_only_role_lock,
+                                clean_desc: "http_bridge_domain_event",
+                            },
+                            core::slice::from_ref(lane),
+                        )
+                    {
+                        return Err(message);
+                    }
+                }
+                Ok(())
+            },
+        )
     }
 }
 

@@ -18,17 +18,41 @@ pub(crate) use stage_state::{JitStageOutputKind, JitStageState};
 
 use crate::{AudioBufferPool, DataBatch, GraphNode, ProcessContext};
 
-/// Two-word fat pointer decomposition for trait objects.
+/// Two-word `#[repr(C)]` node handle for C-ABI JIT wrappers.
 ///
-/// Used to pass `dyn GraphNode` references through C-ABI JIT wrappers
-/// by splitting the data pointer and vtable pointer into separate values.
+/// - `data` points directly to the concrete node (used by [`concrete_wrapper`] with zero extra
+///   indirection).
+/// - `vtable` holds either `null` (when invoking [`concrete_wrapper`]) or a thin pointer to a
+///   caller-pinned `Option<core::ptr::NonNull<dyn GraphNode>>` slot populated via
+///   [`FatPtr::from_node_slot`] (used by [`fallback_wrapper`]), avoiding any reliance on the
+///   unspecified Rust layout of `*mut dyn GraphNode` wide pointers.
 #[repr(C)]
 #[derive(Debug, Clone, Copy)]
 pub struct FatPtr {
     /// Pointer to the concrete object data.
     pub data: *mut (),
-    /// Pointer to the trait vtable.
+    /// Thin pointer to `Option<core::ptr::NonNull<dyn GraphNode>>` for [`fallback_wrapper`],
+    /// or `null` when invoking [`concrete_wrapper`].
     pub vtable: *mut (),
+}
+
+impl FatPtr {
+    /// Stores `node` in a caller-owned slot and returns a [`FatPtr`] usable with both
+    /// [`concrete_wrapper`] and [`fallback_wrapper`] for as long as `slot` remains stationary
+    /// and `node` remains exclusively borrowed.
+    #[inline]
+    #[must_use]
+    pub fn from_node_slot(
+        slot: &mut Option<core::ptr::NonNull<dyn GraphNode>>,
+        node: &mut dyn GraphNode,
+    ) -> Self {
+        let raw = core::ptr::NonNull::from(node);
+        *slot = Some(raw);
+        Self {
+            data: raw.as_ptr().cast::<()>(),
+            vtable: core::ptr::from_mut(slot).cast::<()>(),
+        }
+    }
 }
 
 /// # Safety
@@ -61,11 +85,11 @@ pub unsafe extern "C" fn concrete_wrapper<T: GraphNode>(
 }
 
 /// # Safety
-/// This function is unsafe because it dereferences raw pointers and uses transmute to reconstruct a trait object.
-// SAFETY: Caller guarantees `(data, vtable)` form a valid fat pointer to a
-// `dyn GraphNode`. All other pointer args are valid per the JIT calling convention.
+/// All pointer arguments must be valid per the JIT calling convention, and `vtable` must point
+/// to a stationary `Option<core::ptr::NonNull<dyn GraphNode>>` slot populated by
+/// [`FatPtr::from_node_slot`] referencing a live, exclusively accessible `GraphNode`.
 pub unsafe extern "C" fn fallback_wrapper(
-    data: *mut (),
+    _data: *mut (),
     vtable: *mut (),
     inputs: *mut DataBatch,
     frames: usize,
@@ -73,25 +97,23 @@ pub unsafe extern "C" fn fallback_wrapper(
     ctx: *const ProcessContext,
     output: *mut DataBatch,
 ) {
-    // Reconstructs a trait-object fat pointer from (data, vtable) components.
-    // transmute_undefined_repr: unavoidable for the C-ABI JIT boundary; tested
-    // by the JIT execution tests.
-    #[expect(
-        clippy::transmute_undefined_repr,
-        reason = "reconstructs a &dyn GraphNode from its (data, vtable) fat-pointer components at the C-ABI JIT boundary; tested by the JIT execution tests"
-    )]
-    // SAFETY: The caller guarantees `(data, vtable)` came from a valid
-    // `&dyn GraphNode`, so recomposing them into the fat pointer is sound.
-    let raw_trait_ptr: *mut dyn GraphNode = unsafe { core::mem::transmute((data, vtable)) };
-    // SAFETY: `raw_trait_ptr` was just reconstructed from valid components.
-    let node = unsafe { &mut *raw_trait_ptr };
+    // SAFETY: Caller guarantees `vtable` points to a valid `Option<NonNull<dyn GraphNode>>`
+    // slot created by `FatPtr::from_node_slot`.
+    let node_slot = unsafe { *vtable.cast::<Option<core::ptr::NonNull<dyn GraphNode>>>() };
     // SAFETY: `inputs` is a valid, aligned pointer; ownership transferred via `ptr::read`.
     let inputs = unsafe { core::ptr::read(inputs) };
     // SAFETY: `pool` is a valid pointer to the engine's `AudioBufferPool`.
     let pool = unsafe { &mut *pool };
     // SAFETY: `ctx` is a valid pointer to the engine's `ProcessContext`.
     let ctx = unsafe { &*ctx };
-    let res = node.process_buffer(inputs, frames, pool, ctx);
+    let res = if let Some(mut node_ptr) = node_slot {
+        // SAFETY: `node_ptr` came from a valid exclusive `&mut dyn GraphNode` stored in `slot`.
+        let node = unsafe { node_ptr.as_mut() };
+        node.process_buffer(inputs, frames, pool, ctx)
+    } else {
+        inputs.return_to_pool(pool);
+        pool.get_data_batch(0)
+    };
     // SAFETY: `output` is a valid, aligned, writable pointer.
     unsafe { core::ptr::write(output, res) };
 }
@@ -1005,19 +1027,17 @@ mod tests {
         };
         let jit_graph = compile_graph(desc).expect("JIT fan-out graph should compile");
 
+        let mut node_slots: [Option<core::ptr::NonNull<dyn GraphNode>>; 5] = [None; 5];
         let mut fat_ptrs = [FatPtr {
             data: core::ptr::null_mut(),
             vtable: core::ptr::null_mut(),
         }; 5];
-        for (i, node) in nodes.iter_mut().enumerate() {
-            let raw_ptr: *mut dyn GraphNode = &mut **node;
-            #[expect(
-                clippy::transmute_undefined_repr,
-                reason = "split dyn GraphNode fat pointer for JIT test invocation"
-            )]
-            // SAFETY: `*mut dyn GraphNode` is a two-word fat pointer `(data, vtable)` matching `(*mut (), *mut ())` on 64-bit targets.
-            let (data, vtable): (*mut (), *mut ()) = unsafe { core::mem::transmute(raw_ptr) };
-            fat_ptrs[i] = FatPtr { data, vtable };
+        for ((slot, fat_ptr), node) in node_slots
+            .iter_mut()
+            .zip(fat_ptrs.iter_mut())
+            .zip(nodes.iter_mut())
+        {
+            *fat_ptr = FatPtr::from_node_slot(slot, &mut **node);
         }
 
         let mut pool = AudioBufferPool::new();

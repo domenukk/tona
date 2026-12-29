@@ -25,7 +25,6 @@ fn test_comping_ui_interaction() {
                 )),
                 ..default()
             })
-            .disable::<bevy::audio::AudioPlugin>()
             .disable::<bevy::winit::WinitPlugin>(),
     );
     app.add_plugins(vut::VutPlugin);

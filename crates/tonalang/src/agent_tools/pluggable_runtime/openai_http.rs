@@ -8,7 +8,7 @@ use std::{
         Arc,
         atomic::{AtomicBool, Ordering},
     },
-    time::Duration,
+    time::{Duration, Instant},
 };
 
 use llm_tool::ToolDefinition;
@@ -25,6 +25,7 @@ use crate::{
 const HTTP_HEADER_DELIMITER: &str = "\r\n\r\n";
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(5);
 const READ_TIMEOUT: Duration = Duration::from_secs(DEFAULT_LIVE_STREAM_TIMEOUT_SECS);
+const CANCEL_POLL_READ_TIMEOUT: Duration = Duration::from_millis(200);
 const DEFAULT_HTTP_PORT: u16 = 80;
 const MAX_HTTP_RESPONSE_BYTES: usize = 8 * 1024 * 1024;
 const ROLE_SYSTEM: &str = "system";
@@ -482,7 +483,7 @@ impl CoProducerChatClient for OpenAiCompatibleToolClient {
         let mut stream = TcpStream::connect_timeout(&addr, CONNECT_TIMEOUT)
             .map_err(|e| format!("Failed connecting to {} ({addr}): {e}", self.endpoint_url))?;
         stream
-            .set_read_timeout(Some(READ_TIMEOUT))
+            .set_read_timeout(Some(CANCEL_POLL_READ_TIMEOUT))
             .map_err(|e| format!("Failed setting read timeout on {addr}: {e}"))?;
         stream
             .set_write_timeout(Some(CONNECT_TIMEOUT))
@@ -502,6 +503,7 @@ impl CoProducerChatClient for OpenAiCompatibleToolClient {
 
         let mut raw_resp = Vec::with_capacity(4096);
         let mut buf = [0_u8; 8192];
+        let read_start = Instant::now();
         loop {
             if self.is_cancelled() {
                 return Err(String::from("Cancelled by user"));
@@ -515,6 +517,19 @@ impl CoProducerChatClient for OpenAiCompatibleToolClient {
                     raw_resp.extend_from_slice(&buf[..n]);
                 }
                 Err(err) if err.kind() == std::io::ErrorKind::Interrupted => {}
+                Err(err)
+                    if matches!(
+                        err.kind(),
+                        std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                    ) =>
+                {
+                    if self.is_cancelled() {
+                        return Err(String::from("Cancelled by user"));
+                    }
+                    if read_start.elapsed() >= READ_TIMEOUT {
+                        return Err(format!("Failed reading HTTP response from {addr}: {err}"));
+                    }
+                }
                 Err(err) => {
                     return Err(format!("Failed reading HTTP response from {addr}: {err}"));
                 }

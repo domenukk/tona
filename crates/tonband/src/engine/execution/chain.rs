@@ -63,6 +63,7 @@ impl AudioThreadState {
         frames: usize,
         context: &ProcessContext,
         stages: &mut [crate::jit::JitStageState; MAX_JIT_CHAIN_LEN],
+        node_slots: &mut [Option<core::ptr::NonNull<dyn GraphNode>>; MAX_JIT_CHAIN_LEN],
     ) -> bool {
         for (i, &dense_id) in chain.iter().enumerate() {
             if dense_id >= self.nodes.len() || dense_id >= self.dense_to_id.len() {
@@ -126,23 +127,9 @@ impl AudioThreadState {
             let can_auto_suspend = track_silence
                 && !node.is_generator()
                 && node.subsystem_role() == crate::graph::NodeSubsystemRole::PureProcessor;
-            let raw_ptr: *mut dyn GraphNode = &mut **node;
-            // clippy::transmute_undefined_repr is allowed here:
-            // decomposing a `*mut dyn GraphNode` into its (data, vtable)
-            // words is the canonical way to marshal trait objects across
-            // the C-ABI JIT boundary. No `#[repr(C)]` type expresses a
-            // `dyn Trait` fat-pointer layout, so the transmute is
-            // unavoidable; the word order matches the platform ABI and is
-            // exercised by the JIT execution tests.
-            #[expect(
-                clippy::transmute_undefined_repr,
-                reason = "dyn-trait fat-pointer split is unavoidable at the JIT ABI boundary; word order matches the platform ABI and is exercised by the JIT execution tests"
-            )]
-            let (data, vtable): (*mut (), *mut ()) =
-                // SAFETY: Transmuting dyn trait object reference into fat pointer components (data, vtable) is safe because the fat pointer layout matches the standard Rust ABI representation.
-                unsafe { core::mem::transmute(raw_ptr) };
+            let node_handle = crate::jit::FatPtr::from_node_slot(&mut node_slots[i], &mut **node);
             stages[i] = crate::jit::JitStageState {
-                node: crate::jit::FatPtr { data, vtable },
+                node: node_handle,
                 silent_samples,
                 drain_samples,
                 can_auto_suspend: u8::from(can_auto_suspend),
@@ -197,7 +184,15 @@ impl AudioThreadState {
         #[cfg(feature = "jit")]
         if use_jit {
             let mut stage_states = [crate::jit::JitStageState::ZERO; MAX_JIT_CHAIN_LEN];
-            if self.prepare_jit_chain_stages(chain, frames, context, &mut stage_states) {
+            let mut node_slots: [Option<core::ptr::NonNull<dyn GraphNode>>; MAX_JIT_CHAIN_LEN] =
+                [None; MAX_JIT_CHAIN_LEN];
+            if self.prepare_jit_chain_stages(
+                chain,
+                frames,
+                context,
+                &mut stage_states,
+                &mut node_slots,
+            ) {
                 let mut input_batch = self.collect_node_inputs(chain[0]);
                 self.apply_master_resample_routing(chain[0], frames, &mut input_batch);
                 self.apply_track_bus_routing(chain[0], frames, &mut input_batch);

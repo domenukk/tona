@@ -37,7 +37,6 @@ fn test_cable_spawns_at_correct_camera_position() {
                 ..default()
             })
             .disable::<bevy::log::LogPlugin>()
-            .disable::<bevy::audio::AudioPlugin>()
             .disable::<bevy::winit::WinitPlugin>(),
     );
 

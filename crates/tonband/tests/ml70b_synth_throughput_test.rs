@@ -189,7 +189,7 @@ fn build_batch(
     pool: &mut AudioBufferPool,
 ) -> DataBatch {
     let def = node.definition();
-    let mut batch = pool.get_data_batch(def.inputs.len());
+    let mut batch = DataBatch::default();
     let mut audio_port_cursor = 0_usize;
     for port in &def.inputs {
         if let Some(&(_, v)) = overrides.iter().find(|&&(name, _)| name == port.name) {
@@ -1083,6 +1083,13 @@ fn test_ml70b_p2_2_trig_hygiene_and_zero_rt_allocations() {
     for mb in (0..8).map(|_| pool.get_midi_buffer()).collect::<Vec<_>>() {
         pool.return_midi_buffer(mb);
     }
+    {
+        let mut global_warm = AudioBufferPool::new();
+        for cap in [1, 2, 4, 8, 16, 32, 64, 128, 256] {
+            pool.warm_data_batches(16, cap);
+            global_warm.warm_data_batches(16, cap);
+        }
+    }
 
     let ctx = ProcessContext::new(SAMPLE_RATE_48K, BENCH_CHANNELS, 0);
     let sr48 = f64::from(SAMPLE_RATE_48K);
@@ -1165,6 +1172,7 @@ fn test_ml70b_p2_2_trig_hygiene_and_zero_rt_allocations() {
                     .all(|s| s.is_finite())
             );
             pool.return_audio_buffer(buf);
+            pool.return_data_batch(out);
         }
         let counts = RtAllocScope::counts();
         drop(rt_scope);

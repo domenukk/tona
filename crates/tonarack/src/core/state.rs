@@ -1,4 +1,8 @@
+#[cfg(feature = "std")]
+use std::any::TypeId;
 use std::collections::HashMap;
+#[cfg(feature = "std")]
+use std::sync::{Mutex, OnceLock};
 
 pub use audio_engine::data_model::NodeState;
 use bevy::prelude::*;
@@ -6,26 +10,147 @@ use fast_rands::StdRand;
 use serde::{Deserialize, Serialize};
 use uuid::Uuid;
 
-/// Wrapper around `SerdeAnyMap` to enforce Send + Sync.
-#[derive(Debug, Default)]
-#[cfg_attr(feature = "std", derive(Serialize, Deserialize))]
-pub struct NodeMetadata(pub serde_anymap::serdeany::SerdeAnyMap);
+#[cfg(feature = "std")]
+struct SendSyncMetadataEntry {
+    id: TypeId,
+    contains: fn(&serde_anymap::serdeany::SerdeAnyMap) -> bool,
+}
 
-// SAFETY: NodeMetadata wraps SerdeAnyMap which is only accessed from the main Bevy thread.
-// We guarantee single-threaded access through Bevy's ECS scheduling, and the insert method
-// only allows types that are Send + Sync.
+#[cfg(feature = "std")]
+static EXTRA_SEND_SYNC_METADATA: OnceLock<Mutex<Vec<SendSyncMetadataEntry>>> = OnceLock::new();
+
+#[cfg(feature = "std")]
+const _: () = {
+    const fn assert_send_sync<T: Send + Sync>() {}
+    assert_send_sync::<crate::core::metadata::KnobValues>();
+    assert_send_sync::<crate::core::metadata::FilePath>();
+    assert_send_sync::<crate::core::metadata::PluginState>();
+    assert_send_sync::<crate::core::metadata::IsCollapsed>();
+    assert_send_sync::<crate::core::metadata::IsBypassed>();
+    assert_send_sync::<crate::modules::granular::GranularModuleState>();
+    #[cfg(feature = "super-nodes")]
+    assert_send_sync::<crate::modules::sampler::SamplerModuleState>();
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wasm-plugins"))]
+    assert_send_sync::<crate::modules::wasm_dsp::WasmDspModuleState>();
+};
+
+#[cfg(feature = "std")]
+fn is_builtin_send_sync_metadata_id(id: TypeId) -> bool {
+    if id == TypeId::of::<crate::core::metadata::KnobValues>()
+        || id == TypeId::of::<crate::core::metadata::FilePath>()
+        || id == TypeId::of::<crate::core::metadata::PluginState>()
+        || id == TypeId::of::<crate::core::metadata::IsCollapsed>()
+        || id == TypeId::of::<crate::core::metadata::IsBypassed>()
+        || id == TypeId::of::<crate::modules::granular::GranularModuleState>()
+    {
+        return true;
+    }
+    #[cfg(feature = "super-nodes")]
+    if id == TypeId::of::<crate::modules::sampler::SamplerModuleState>() {
+        return true;
+    }
+    #[cfg(all(not(target_arch = "wasm32"), feature = "wasm-plugins"))]
+    if id == TypeId::of::<crate::modules::wasm_dsp::WasmDspModuleState>() {
+        return true;
+    }
+    false
+}
+
+/// Wrapper around `SerdeAnyMap` that enforces `Send + Sync` for all inserted and deserialized entries.
+#[derive(Debug, Default)]
+#[cfg_attr(feature = "std", derive(Serialize))]
+pub struct NodeMetadata(serde_anymap::serdeany::SerdeAnyMap);
+
+#[cfg(feature = "std")]
+impl<'de> Deserialize<'de> for NodeMetadata {
+    fn deserialize<D: serde::Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        struct NodeMetadataVisitor;
+        impl<'de> serde::de::Visitor<'de> for NodeMetadataVisitor {
+            type Value = serde_anymap::serdeany::SerdeAnyMap;
+
+            fn expecting(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+                formatter.write_str("a NodeMetadata newtype wrapping SerdeAnyMap")
+            }
+
+            fn visit_newtype_struct<D: serde::Deserializer<'de>>(
+                self,
+                deserializer: D,
+            ) -> Result<Self::Value, D::Error> {
+                serde_anymap::serdeany::SerdeAnyMap::deserialize(deserializer)
+            }
+        }
+        let raw = deserializer.deserialize_newtype_struct("NodeMetadata", NodeMetadataVisitor)?;
+        if raw.is_empty() {
+            return Ok(Self(raw));
+        }
+        let mut verified = usize::from(raw.contains::<crate::core::metadata::KnobValues>())
+            + usize::from(raw.contains::<crate::core::metadata::FilePath>())
+            + usize::from(raw.contains::<crate::core::metadata::PluginState>())
+            + usize::from(raw.contains::<crate::core::metadata::IsCollapsed>())
+            + usize::from(raw.contains::<crate::core::metadata::IsBypassed>())
+            + usize::from(raw.contains::<crate::modules::granular::GranularModuleState>());
+        #[cfg(feature = "super-nodes")]
+        {
+            verified += usize::from(raw.contains::<crate::modules::sampler::SamplerModuleState>());
+        }
+        #[cfg(all(not(target_arch = "wasm32"), feature = "wasm-plugins"))]
+        {
+            verified += usize::from(raw.contains::<crate::modules::wasm_dsp::WasmDspModuleState>());
+        }
+        if verified < raw.len()
+            && let Some(extras) = EXTRA_SEND_SYNC_METADATA.get()
+        {
+            let guard = match extras.lock() {
+                Ok(g) => g,
+                Err(poisoned) => poisoned.into_inner(),
+            };
+            for entry in guard.iter() {
+                verified += usize::from((entry.contains)(&raw));
+            }
+        }
+        if verified != raw.len() {
+            return Err(serde::de::Error::custom(
+                "NodeMetadata contains a metadata type not registered as Send + Sync",
+            ));
+        }
+        Ok(Self(raw))
+    }
+}
+
 #[expect(
     clippy::non_send_fields_in_send_ty,
-    reason = "SAFETY above: SerdeAnyMap is only accessed from the main Bevy thread and insert() requires Send + Sync values"
+    reason = "SAFETY below: inner SerdeAnyMap is private, insert() requires Send + Sync, and Deserialize rejects entries outside the compile-time-verified Send + Sync set"
 )]
-// SAFETY: SerdeAnyMap is only accessed from the main Bevy thread (single-threaded
-// via ECS scheduling) and insert() only accepts Send + Sync values.
+// SAFETY: `SerdeAnyMap` is a `hashbrown::HashMap<TypeRepr, Box<dyn SerdeAny>>` with no interior
+// mutability. The field is private, `insert()` bounds `T: Send + Sync`, and `Deserialize` verifies
+// every present entry belongs to the built-in or `register_send_sync_metadata` `Send + Sync` set.
 unsafe impl Send for NodeMetadata {}
-// SAFETY: NodeMetadata is only accessed through Bevy's synchronized resource system,
-// and all contained types are required to be Send + Sync via the insert method.
+// SAFETY: Same invariants as `Send`: `SerdeAnyMap` holds only verified `Send + Sync` values behind
+// `&self` with no unsynchronized interior mutability.
 unsafe impl Sync for NodeMetadata {}
 
 impl NodeMetadata {
+    /// Registers an additional `Send + Sync` metadata type so [`NodeMetadata`] allows it during
+    /// deserialization. Built-in metadata types are already allowed.
+    #[cfg(feature = "std")]
+    pub fn register_send_sync_metadata<T: serde_anymap::serdeany::SerdeAny + Send + Sync>() {
+        let id = TypeId::of::<T>();
+        if is_builtin_send_sync_metadata_id(id) {
+            return;
+        }
+        let registry = EXTRA_SEND_SYNC_METADATA.get_or_init(|| Mutex::new(Vec::new()));
+        let mut guard = match registry.lock() {
+            Ok(g) => g,
+            Err(poisoned) => poisoned.into_inner(),
+        };
+        if !guard.iter().any(|entry| entry.id == id) {
+            guard.push(SendSyncMetadataEntry {
+                id,
+                contains: serde_anymap::serdeany::SerdeAnyMap::contains::<T>,
+            });
+        }
+    }
+
     /// Creates a new empty metadata map.
     #[must_use]
     pub fn new() -> Self {

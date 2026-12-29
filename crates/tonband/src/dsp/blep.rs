@@ -31,7 +31,7 @@ const COEFF_COUNT: usize = 9;
 /// Offset that maps `x in [-4, 4)` onto the segment index `0..8`.
 const SEGMENT_INDEX_OFFSET: f32 = BLEP_HALF_SUPPORT;
 /// The unit step of a bipolar saw / pulse is 2.0, so the unit-step residual is doubled.
-#[cfg(any(not(feature = "mcu-lite"), feature = "simd"))]
+#[cfg(not(feature = "mcu-lite"))]
 const BIPOLAR_STEP_HEIGHT: f32 = 2.0;
 
 /// Residual `R(x) = S(x) - u(x)` of the integrated septic B-spline, one polynomial per unit
@@ -254,73 +254,32 @@ pub fn bipolar_blep_uniform_dt_vec(t: f32x8, dt0: f32) -> f32x8 {
     if !dt0.is_finite() || dt0 <= 0.0 || dt0 >= BLEP_NYQUIST_PHASE_INC {
         return f32x8::ZERO;
     }
-    if dt0 > BLEP_MAX_PHASE_INC {
-        return two_point_bipolar_blep_vec(t, f32x8::splat(dt0));
+    #[cfg(feature = "mcu-lite")]
+    {
+        two_point_bipolar_blep_vec(t, f32x8::splat(dt0))
     }
-    let inc0 = dt0.max(BLEP_MIN_PHASE_INC);
-    let reach = f32x8::splat(BLEP_HALF_SUPPORT * inc0);
-    let one = f32x8::ONE;
-    let mask_low = t.simd_lt(reach);
-    let mask_high = t.simd_gt(one - reach);
-    let active = mask_low | mask_high;
-    if !active.any() {
-        return f32x8::ZERO;
-    }
-    let a = mask_low.select(t, one - t) * f32x8::splat(1.0 / inc0);
-    let scale = mask_low.select(
-        f32x8::splat(BIPOLAR_STEP_HEIGHT),
-        f32x8::splat(-BIPOLAR_STEP_HEIGHT),
-    );
-    let m1 = a.simd_ge(one);
-    let m2 = a.simd_ge(f32x8::splat(2.0));
-    let m3 = a.simd_ge(f32x8::splat(3.0));
-    let mut poly = f32x8::ZERO;
-    for d in (0..COEFF_COUNT).rev() {
-        let c01 = m1.select(
-            f32x8::splat(RESIDUAL_SEGMENTS[5][d]),
-            f32x8::splat(RESIDUAL_SEGMENTS[4][d]),
-        );
-        let c23 = m3.select(
-            f32x8::splat(RESIDUAL_SEGMENTS[7][d]),
-            f32x8::splat(RESIDUAL_SEGMENTS[6][d]),
-        );
-        let coeff = m2.select(c23, c01);
-        poly = poly.mul_add(a, coeff);
-    }
-    let poly = poly.max(f32x8::splat(-0.5)).min(f32x8::ZERO);
-    active.select(scale * poly, f32x8::ZERO)
-}
-
-/// Pure-SIMD 8-lane evaluation of [`bipolar_blep`].
-#[cfg(feature = "simd")]
-#[inline]
-#[must_use]
-pub fn bipolar_blep_vec(t: f32x8, dt: f32x8) -> f32x8 {
-    let high_mask = dt.simd_gt(f32x8::splat(BLEP_MAX_PHASE_INC));
-    let all_high = high_mask.all();
-    if all_high {
-        return two_point_bipolar_blep_vec(t, dt);
-    }
-
-    let inc = dt
-        .max(f32x8::splat(BLEP_MIN_PHASE_INC))
-        .min(f32x8::splat(BLEP_MAX_PHASE_INC));
-    let reach = f32x8::splat(BLEP_HALF_SUPPORT) * inc;
-    let one = f32x8::ONE;
-    let mask_low = t.simd_lt(reach);
-    let mask_high = t.simd_gt(one - reach);
-    let active = mask_low | mask_high;
-    let septic = if active.any() {
-        let a = mask_low.select(t, one - t) / inc;
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        if dt0 > BLEP_MAX_PHASE_INC {
+            return two_point_bipolar_blep_vec(t, f32x8::splat(dt0));
+        }
+        let inc0 = dt0.max(BLEP_MIN_PHASE_INC);
+        let reach = f32x8::splat(BLEP_HALF_SUPPORT * inc0);
+        let one = f32x8::ONE;
+        let mask_low = t.simd_lt(reach);
+        let mask_high = t.simd_gt(one - reach);
+        let active = mask_low | mask_high;
+        if !active.any() {
+            return f32x8::ZERO;
+        }
+        let a = mask_low.select(t, one - t) * f32x8::splat(1.0 / inc0);
         let scale = mask_low.select(
             f32x8::splat(BIPOLAR_STEP_HEIGHT),
             f32x8::splat(-BIPOLAR_STEP_HEIGHT),
         );
-
         let m1 = a.simd_ge(one);
         let m2 = a.simd_ge(f32x8::splat(2.0));
         let m3 = a.simd_ge(f32x8::splat(3.0));
-
         let mut poly = f32x8::ZERO;
         for d in (0..COEFF_COUNT).rev() {
             let c01 = m1.select(
@@ -336,14 +295,69 @@ pub fn bipolar_blep_vec(t: f32x8, dt: f32x8) -> f32x8 {
         }
         let poly = poly.max(f32x8::splat(-0.5)).min(f32x8::ZERO);
         active.select(scale * poly, f32x8::ZERO)
-    } else {
-        f32x8::ZERO
-    };
+    }
+}
 
-    if high_mask.any() {
-        high_mask.select(two_point_bipolar_blep_vec(t, dt), septic)
-    } else {
-        septic
+/// Pure-SIMD 8-lane evaluation of [`bipolar_blep`].
+#[cfg(feature = "simd")]
+#[inline]
+#[must_use]
+pub fn bipolar_blep_vec(t: f32x8, dt: f32x8) -> f32x8 {
+    #[cfg(feature = "mcu-lite")]
+    {
+        two_point_bipolar_blep_vec(t, dt)
+    }
+    #[cfg(not(feature = "mcu-lite"))]
+    {
+        let high_mask = dt.simd_gt(f32x8::splat(BLEP_MAX_PHASE_INC));
+        let all_high = high_mask.all();
+        if all_high {
+            return two_point_bipolar_blep_vec(t, dt);
+        }
+
+        let inc = dt
+            .max(f32x8::splat(BLEP_MIN_PHASE_INC))
+            .min(f32x8::splat(BLEP_MAX_PHASE_INC));
+        let reach = f32x8::splat(BLEP_HALF_SUPPORT) * inc;
+        let one = f32x8::ONE;
+        let mask_low = t.simd_lt(reach);
+        let mask_high = t.simd_gt(one - reach);
+        let active = mask_low | mask_high;
+        let septic = if active.any() {
+            let a = mask_low.select(t, one - t) / inc;
+            let scale = mask_low.select(
+                f32x8::splat(BIPOLAR_STEP_HEIGHT),
+                f32x8::splat(-BIPOLAR_STEP_HEIGHT),
+            );
+
+            let m1 = a.simd_ge(one);
+            let m2 = a.simd_ge(f32x8::splat(2.0));
+            let m3 = a.simd_ge(f32x8::splat(3.0));
+
+            let mut poly = f32x8::ZERO;
+            for d in (0..COEFF_COUNT).rev() {
+                let c01 = m1.select(
+                    f32x8::splat(RESIDUAL_SEGMENTS[5][d]),
+                    f32x8::splat(RESIDUAL_SEGMENTS[4][d]),
+                );
+                let c23 = m3.select(
+                    f32x8::splat(RESIDUAL_SEGMENTS[7][d]),
+                    f32x8::splat(RESIDUAL_SEGMENTS[6][d]),
+                );
+                let coeff = m2.select(c23, c01);
+                poly = poly.mul_add(a, coeff);
+            }
+            let poly = poly.max(f32x8::splat(-0.5)).min(f32x8::ZERO);
+            active.select(scale * poly, f32x8::ZERO)
+        } else {
+            f32x8::ZERO
+        };
+
+        if high_mask.any() {
+            high_mask.select(two_point_bipolar_blep_vec(t, dt), septic)
+        } else {
+            septic
+        }
     }
 }
 

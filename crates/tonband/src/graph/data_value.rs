@@ -221,9 +221,12 @@ impl DataValue {
         }
     }
 
-    /// Scrubs non-finite (`NaN` / `±Inf`) samples in `Audio` / `Automation` buffers to `0.0`
-    /// and replaces non-finite `Control` values with `DataValue::None` so corrupted scalars
-    /// never poison downstream DSP nodes or escape onto output ports.
+    /// No-op under `feature = "mcu-lite"`.
+    ///
+    /// To save MCU cycles, per-edge `NaN`/`±Inf` scrubbing is skipped when `mcu-lite` is enabled
+    /// (including in `From<AudioBuffer>`). Master-output clamping in `engine::execution::buffers`
+    /// still scrubs non-finite samples before DAC output, while internal feedback, IIR, and
+    /// `Control` edges remain unguarded.
     #[cfg(feature = "mcu-lite")]
     #[inline]
     pub const fn sanitize_non_finite_in_batch(&mut self) {}

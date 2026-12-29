@@ -833,53 +833,227 @@ impl StudioBridgeRequest {
     /// must be gated by the server's render rate and concurrency limiters.
     #[must_use]
     pub const fn is_server_rate_limited_render_command(&self) -> bool {
-        use crate::ffi_studio_state::StudioDomainEvent;
-        matches!(
-            self,
+        match self {
             Self::RenderOfflineAudio { .. }
-                | Self::RenderMasteredOfflineAudio(_)
-                | Self::ExportVideo { .. }
-                | Self::ExportFlacAudio(_)
-                | Self::ExportStemsZip(_)
-                | Self::StepAudioAndCaptureTelemetry { .. }
-                | Self::GetMipmapWaveformPyramid { .. }
-                | Self::RenderVideoStageFrame { .. }
-                | Self::ConsolidateClips { .. }
-                | Self::DispatchStudioEvent {
-                    event: StudioDomainEvent::BounceInPlace { .. }
-                        | StudioDomainEvent::FreezeTrack { .. }
-                        | StudioDomainEvent::ConsolidateSelection { .. }
-                        | StudioDomainEvent::RenderCompTakes { .. }
-                }
-        )
+            | Self::RenderMasteredOfflineAudio(_)
+            | Self::ExportVideo { .. }
+            | Self::ExportFlacAudio(_)
+            | Self::ExportStemsZip(_)
+            | Self::StepAudioAndCaptureTelemetry { .. }
+            | Self::GetMipmapWaveformPyramid { .. }
+            | Self::RenderVideoStageFrame { .. }
+            | Self::ConsolidateClips { .. } => true,
+            Self::DispatchStudioEvent { event } => event.is_server_rate_limited_render(),
+            Self::LoadScript { .. }
+            | Self::LoadScriptWithFiles { .. }
+            | Self::LoadRemoteScript { .. }
+            | Self::FormatScript
+            | Self::GetLens
+            | Self::GetWorkspaceLens
+            | Self::LoadWorkspaceFiles { .. }
+            | Self::ApplyWorkspaceSurgicalEdit { .. }
+            | Self::ScrubInCodeValue { .. }
+            | Self::ScrubInCodeValueAtLine { .. }
+            | Self::SelectInCodeTag { .. }
+            | Self::SelectInCodeTagAtLine { .. }
+            | Self::GetTouchCompletions { .. }
+            | Self::UpdatePianoRollStep { .. }
+            | Self::AppendPianoRollStep { .. }
+            | Self::TransposeSequence { .. }
+            | Self::AuditionNote { .. }
+            | Self::AuditionSampleSlice { .. }
+            | Self::SetDrumStep { .. }
+            | Self::SetDrumStepModifiers { .. }
+            | Self::SetDrumEuclidean { .. }
+            | Self::ConvertDrumEuclideanToSteps { .. }
+            | Self::AddDrumVoice { .. }
+            | Self::ReorderSections { .. }
+            | Self::ResizeSection { .. }
+            | Self::DuplicateSection { .. }
+            | Self::FixProgressionLoops
+            | Self::SetMelodicBarCount { .. }
+            | Self::SetLinkEnabled { .. }
+            | Self::GetLinkStatus
+            | Self::InsertEffect { .. }
+            | Self::InsertEffectAtSlot { .. }
+            | Self::RemoveEffect { .. }
+            | Self::ReorderDeviceInChain { .. }
+            | Self::SpawnInstrument { .. }
+            | Self::SpawnSampleChop { .. }
+            | Self::RetrySave
+            | Self::SyncOutbox
+            | Self::BakePunchInFx { .. }
+            | Self::SeekToBeat { .. }
+            | Self::SeekToBeatWarm { .. }
+            | Self::PlanQuantizedPeerJoin { .. }
+            | Self::JumpToSection { .. }
+            | Self::MorphToSection { .. }
+            | Self::SetNodeParameter { .. }
+            | Self::TriggerPunchInFx { .. }
+            | Self::GetModuleCatalog
+            | Self::CollabCreateOrJoin { .. }
+            | Self::CollabSurgicalEdit { .. }
+            | Self::CollabUpdateCursor { .. }
+            | Self::CollabCreateSnapshot { .. }
+            | Self::CollabRestoreRevision { .. }
+            | Self::RunCoProducerAgent { .. }
+            | Self::CancelCoProducerAgent { .. }
+            | Self::IngestTimingSyncSample { .. }
+            | Self::GetStudioState
+            | Self::MutateTrackStyle { .. }
+            | Self::LoadCustomSampleWav { .. }
+            | Self::SetVideoSubsystemEnabled { .. }
+            | Self::ExportSeekableTonaBundleV3 { .. }
+            | Self::ImportSeekableTonaBundleV3 { .. }
+            | Self::ExportProjectTreeZip { .. }
+            | Self::ImportProjectTreeZip { .. }
+            | Self::GetProjectTreeSnapshot { .. }
+            | Self::GetAudioRouteStatus
+            | Self::ConfigureAudioDevice { .. }
+            | Self::SetCalibrationTestTone { .. }
+            | Self::ExportAbletonAls { .. }
+            | Self::ExportMidiSmf { .. }
+            | Self::PreviewStyleMutation { .. }
+            | Self::ResolveMusicalConflict { .. }
+            | Self::JjCheckoutRevision { .. }
+            | Self::GetMusicalConflicts
+            | Self::ImportMidiBytes { .. }
+            | Self::ImportAlsXml { .. }
+            | Self::ApplySurgicalEdit { .. }
+            | Self::SetSpatialHeadTracking { .. }
+            | Self::GetRemoteVstSessionSnapshot { .. }
+            | Self::DispatchRemoteVstEvent { .. }
+            | Self::FocusWorkspaceFile { .. }
+            | Self::ApplyWorkspaceFileEdit { .. }
+            | Self::ListProjects
+            | Self::CreateProject(_)
+            | Self::SwitchProject(_)
+            | Self::SaveProjectAs(_)
+            | Self::RenameProject(_)
+            | Self::DeleteProject(_)
+            | Self::ImportTonaFile(_)
+            | Self::GetHoverInfo(_)
+            | Self::GetDefinitionSpan(_)
+            | Self::RebaseClientPendingEdits(_)
+            | Self::GetTonaRackPatch { .. }
+            | Self::SaveTonaRackPatch { .. }
+            | Self::SetMissingPolicy { .. }
+            | Self::GetMissingCapabilities { .. }
+            | Self::PullVocalModel { .. } => false,
+        }
     }
 
     /// Returns `true` when this request is unconditionally forbidden for [`crate::collab::SessionRole::Jammer`].
     #[must_use]
     pub const fn is_jammer_unconditionally_forbidden(&self) -> bool {
-        use crate::ffi_studio_state::StudioDomainEvent;
-        matches!(
-            self,
+        match self {
             Self::CollabRestoreRevision { .. }
-                | Self::JjCheckoutRevision { .. }
-                | Self::ImportTonaFile(_)
-                | Self::ImportSeekableTonaBundleV3 { .. }
-                | Self::ImportProjectTreeZip { .. }
-                | Self::ImportAlsXml { .. }
-                | Self::ImportMidiBytes { .. }
-                | Self::SwitchProject(_)
-                | Self::CreateProject(_)
-                | Self::DeleteProject(_)
-                | Self::DispatchStudioEvent {
-                    event: StudioDomainEvent::DeleteTrack { .. }
-                        | StudioDomainEvent::JjRestoreOp { .. }
-                        | StudioDomainEvent::JjCheckoutRevision { .. }
-                        | StudioDomainEvent::JjUndo
-                        | StudioDomainEvent::Redo
-                        | StudioDomainEvent::ResetProjectToStarter
-                        | StudioDomainEvent::JjImportSyncBundle { .. }
-                }
-        )
+            | Self::JjCheckoutRevision { .. }
+            | Self::ImportTonaFile(_)
+            | Self::ImportSeekableTonaBundleV3 { .. }
+            | Self::ImportProjectTreeZip { .. }
+            | Self::ImportAlsXml { .. }
+            | Self::ImportMidiBytes { .. }
+            | Self::SwitchProject(_)
+            | Self::CreateProject(_)
+            | Self::SaveProjectAs(_)
+            | Self::RenameProject(_)
+            | Self::DeleteProject(_) => true,
+            Self::DispatchStudioEvent { event } => event.is_jammer_unconditionally_forbidden(),
+            Self::LoadScript { .. }
+            | Self::LoadScriptWithFiles { .. }
+            | Self::LoadRemoteScript { .. }
+            | Self::FormatScript
+            | Self::GetLens
+            | Self::GetWorkspaceLens
+            | Self::LoadWorkspaceFiles { .. }
+            | Self::ApplyWorkspaceSurgicalEdit { .. }
+            | Self::ScrubInCodeValue { .. }
+            | Self::ScrubInCodeValueAtLine { .. }
+            | Self::SelectInCodeTag { .. }
+            | Self::SelectInCodeTagAtLine { .. }
+            | Self::GetTouchCompletions { .. }
+            | Self::UpdatePianoRollStep { .. }
+            | Self::AppendPianoRollStep { .. }
+            | Self::TransposeSequence { .. }
+            | Self::AuditionNote { .. }
+            | Self::AuditionSampleSlice { .. }
+            | Self::SetDrumStep { .. }
+            | Self::SetDrumStepModifiers { .. }
+            | Self::SetDrumEuclidean { .. }
+            | Self::ConvertDrumEuclideanToSteps { .. }
+            | Self::AddDrumVoice { .. }
+            | Self::ReorderSections { .. }
+            | Self::ResizeSection { .. }
+            | Self::DuplicateSection { .. }
+            | Self::FixProgressionLoops
+            | Self::SetMelodicBarCount { .. }
+            | Self::SetLinkEnabled { .. }
+            | Self::GetLinkStatus
+            | Self::InsertEffect { .. }
+            | Self::InsertEffectAtSlot { .. }
+            | Self::RemoveEffect { .. }
+            | Self::ReorderDeviceInChain { .. }
+            | Self::SpawnInstrument { .. }
+            | Self::SpawnSampleChop { .. }
+            | Self::ConsolidateClips { .. }
+            | Self::RetrySave
+            | Self::SyncOutbox
+            | Self::BakePunchInFx { .. }
+            | Self::SeekToBeat { .. }
+            | Self::SeekToBeatWarm { .. }
+            | Self::PlanQuantizedPeerJoin { .. }
+            | Self::JumpToSection { .. }
+            | Self::MorphToSection { .. }
+            | Self::SetNodeParameter { .. }
+            | Self::TriggerPunchInFx { .. }
+            | Self::StepAudioAndCaptureTelemetry { .. }
+            | Self::GetModuleCatalog
+            | Self::CollabCreateOrJoin { .. }
+            | Self::CollabSurgicalEdit { .. }
+            | Self::CollabUpdateCursor { .. }
+            | Self::CollabCreateSnapshot { .. }
+            | Self::RunCoProducerAgent { .. }
+            | Self::CancelCoProducerAgent { .. }
+            | Self::IngestTimingSyncSample { .. }
+            | Self::GetStudioState
+            | Self::MutateTrackStyle { .. }
+            | Self::LoadCustomSampleWav { .. }
+            | Self::GetMipmapWaveformPyramid { .. }
+            | Self::SetVideoSubsystemEnabled { .. }
+            | Self::ExportSeekableTonaBundleV3 { .. }
+            | Self::ExportProjectTreeZip { .. }
+            | Self::GetProjectTreeSnapshot { .. }
+            | Self::GetAudioRouteStatus
+            | Self::ConfigureAudioDevice { .. }
+            | Self::SetCalibrationTestTone { .. }
+            | Self::ExportAbletonAls { .. }
+            | Self::ExportMidiSmf { .. }
+            | Self::ExportVideo { .. }
+            | Self::RenderVideoStageFrame { .. }
+            | Self::PreviewStyleMutation { .. }
+            | Self::ResolveMusicalConflict { .. }
+            | Self::GetMusicalConflicts
+            | Self::ApplySurgicalEdit { .. }
+            | Self::SetSpatialHeadTracking { .. }
+            | Self::GetRemoteVstSessionSnapshot { .. }
+            | Self::DispatchRemoteVstEvent { .. }
+            | Self::RenderOfflineAudio { .. }
+            | Self::FocusWorkspaceFile { .. }
+            | Self::ApplyWorkspaceFileEdit { .. }
+            | Self::ListProjects
+            | Self::ExportFlacAudio(_)
+            | Self::ExportStemsZip(_)
+            | Self::RenderMasteredOfflineAudio(_)
+            | Self::GetHoverInfo(_)
+            | Self::GetDefinitionSpan(_)
+            | Self::RebaseClientPendingEdits(_)
+            | Self::GetTonaRackPatch { .. }
+            | Self::SaveTonaRackPatch { .. }
+            | Self::SetMissingPolicy { .. }
+            | Self::GetMissingCapabilities { .. }
+            | Self::PullVocalModel { .. } => false,
+        }
     }
 
     /// Returns `true` when this request mutates host audio hardware state that must never

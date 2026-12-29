@@ -114,9 +114,6 @@ fn verify_single_preset(preset: Preset) {
         })
         .add_plugins(tonarack::GamePlugin);
     app.add_plugins(bevy::asset::AssetPlugin::default());
-    if std::env::var("TONARACK_NO_CPAL").is_err() {
-        app.add_plugins(bevy::audio::AudioPlugin::default());
-    }
     app.add_plugins(bevy::input::InputPlugin);
     app.add_plugins(bevy::transform::TransformPlugin);
     app.add_plugins(bevy::diagnostic::DiagnosticsPlugin);

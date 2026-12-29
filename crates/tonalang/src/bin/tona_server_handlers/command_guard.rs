@@ -332,6 +332,23 @@ pub fn sanitize_server_bridge_command(
             StudioDomainEvent::ExportStemsZip(input) => {
                 validate_stems_zip_input(slot, input)?;
             }
+            StudioDomainEvent::BounceInPlace { duration_beats, .. }
+            | StudioDomainEvent::ConsolidateSelection {
+                duration_beats: Some(duration_beats),
+                ..
+            } => {
+                if !duration_beats.is_finite() || *duration_beats <= 0.0 {
+                    return Err((
+                        STATUS_BAD_REQUEST,
+                        String::from("Invalid render duration_beats: must be finite and > 0"),
+                    ));
+                }
+                let bpm = resolve_effective_bpm_for_source(slot, None);
+                let secs = *duration_beats
+                    * (SECONDS_PER_MINUTE / bpm.max(MIN_SERVER_BPM_FOR_DERIVED_CHECK));
+                let _valid = validate_server_render_duration_secs(secs)
+                    .map_err(|err| (STATUS_BAD_REQUEST, err))?;
+            }
             _ => {}
         },
         _ => {}

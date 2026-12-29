@@ -251,11 +251,15 @@ def test_rust_ci_workflow_structure_and_caching() -> None:
     assert isinstance(jobs, dict)
     expected_jobs = {
         "build",
+        "test-tonarack",
+        "test-tonalang",
+        "test-tonband-and-aot",
         "rustdoc",
         "typescript-and-vitest",
         "web-embedding-e2e",
         "flutter-daw",
         "cross-os-check",
+        "windows-flutter",
     }
     assert set(jobs.keys()) == expected_jobs
 
@@ -269,16 +273,25 @@ def test_rust_ci_workflow_structure_and_caching() -> None:
 
     for rust_job in (
         "build",
+        "test-tonarack",
+        "test-tonalang",
+        "test-tonband-and-aot",
         "rustdoc",
         "typescript-and-vitest",
         "flutter-daw",
         "cross-os-check",
+        "windows-flutter",
     ):
         steps = jobs[rust_job]["steps"]
-        assert any(
-            isinstance(s, dict) and s.get("uses") == "Swatinem/rust-cache@v2"
+        cache_steps = [
+            s
             for s in steps
-        ), f"{rust_job} missing Swatinem/rust-cache@v2"
+            if isinstance(s, dict) and s.get("uses") == "Swatinem/rust-cache@v2"
+        ]
+        assert cache_steps, f"{rust_job} missing Swatinem/rust-cache@v2"
+        assert (
+            cache_steps[0].get("with", {}).get("cache-on-failure") is True
+        ), f"{rust_job} rust-cache must set cache-on-failure: true"
         assert not any(
             isinstance(s, dict)
             and isinstance(s.get("run"), str)
@@ -312,6 +325,15 @@ def test_rust_ci_workflow_structure_and_caching() -> None:
         in build_runs
     )
     assert "scripts/lint_hygiene.py --no-ts" in build_runs
+    assert "scripts/check_module_coverage.py" in build_runs
+    assert "mcu-lite" in build_runs
+
+    tonband_runs = "\n".join(
+        s["run"]
+        for s in jobs["test-tonband-and-aot"]["steps"]
+        if isinstance(s, dict) and isinstance(s.get("run"), str)
+    )
+    assert "mcu-lite" in tonband_runs
 
     ts_runs = "\n".join(
         s["run"]
@@ -337,7 +359,16 @@ def test_rust_ci_workflow_structure_and_caching() -> None:
         if isinstance(s, dict) and isinstance(s.get("run"), str)
     )
     assert "sudo " not in cross_os_runs, "cross-os-check must not run sudo on Windows"
-    assert "tonalang/server,tonalang/mp3" in cross_os_runs
+
+    win_flutter_runs = "\n".join(
+        s["run"]
+        for s in jobs["windows-flutter"]["steps"]
+        if isinstance(s, dict) and isinstance(s.get("run"), str)
+    )
+    assert "sudo " not in win_flutter_runs, "windows-flutter must not run sudo on Windows"
+    assert "tonalang/server,tonalang/mp3" in win_flutter_runs
+    assert "--reporter=expanded" in win_flutter_runs
+    assert "ffmpeg" in win_flutter_runs
 
     flutter_runs = "\n".join(
         s["run"]
