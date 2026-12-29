@@ -58,7 +58,6 @@ fn test_duophonic_lead_structural_and_audio_validity() {
         })
         .add_plugins(tonarack::GamePlugin);
     app.add_plugins(bevy::asset::AssetPlugin::default());
-    app.add_plugins(bevy::audio::AudioPlugin::default());
     app.add_plugins(bevy::input::InputPlugin);
     app.add_plugins(bevy::transform::TransformPlugin);
     app.add_plugins(bevy::diagnostic::DiagnosticsPlugin);

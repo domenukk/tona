@@ -7,7 +7,6 @@ fn test_keyboard_input_instantiation() {
     app.init_resource::<tonarack::ui::interaction::InteractionState>();
     app.add_plugins(MinimalPlugins);
     app.add_plugins(bevy::asset::AssetPlugin::default());
-    app.add_plugins(bevy::audio::AudioPlugin::default());
 
     // Test instantiation
     let node = KeyboardInputNode::default();

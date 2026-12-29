@@ -63,26 +63,18 @@ mod tests {
 
         // 2) Evaluate JIT chain
         let out_jit = {
-            let nodes: Vec<&dyn GraphNode> = vec![&osc2, &amp2];
+            let mut nodes: Vec<&mut dyn GraphNode> = vec![&mut osc2, &mut amp2];
             let wrappers: Vec<Option<usize>> = nodes
                 .iter()
-                .map(|&n| crate::jit::get_wrapper_for_node(n).map(|w| w as *const () as usize))
+                .map(|n| crate::jit::get_wrapper_for_node(&**n).map(|w| w as *const () as usize))
                 .collect();
             let jit_chain = compile_chain(&wrappers).expect("JIT Compilation failed");
 
-            // Generate raw data array containing the trait object pointer pairs
-            let fat_ptrs: Vec<FatPtr> = nodes
-                .iter()
-                .map(|&n| {
-                    // SAFETY: Transmuting trait object to/from fat pointer components.
-                    // This is the standard way to decompose a trait object for JIT dispatch.
-                    // `transmute_undefined_repr` is intentional: the JIT ABI marshals trait
-                    // objects via their (data, vtable) fat-pointer layout.
-                    #[expect(clippy::transmute_undefined_repr, reason = "JIT ABI marshals trait objects via their (data, vtable) fat-pointer layout; matches the Rust ABI")]
-                    let (data, vtable) =
-                        unsafe { core::mem::transmute::<&dyn GraphNode, (*mut (), *mut ())>(n) };
-                    FatPtr { data, vtable }
-                })
+            let mut node_slots = vec![None; nodes.len()];
+            let fat_ptrs: Vec<FatPtr> = node_slots
+                .iter_mut()
+                .zip(nodes.iter_mut())
+                .map(|(slot, n)| FatPtr::from_node_slot(slot, *n))
                 .collect();
 
             let mut input_batch = dummy.clone_with_pool(&mut pool);
@@ -228,26 +220,19 @@ mod tests {
         let interpreted_duration = start_interpreted.elapsed();
 
         // 2) Execute JIT run
-        let nodes: Vec<&dyn GraphNode> = vec![&osc2, &filter2, &trans2, &amp2, &delay2];
+        let mut nodes: Vec<&mut dyn GraphNode> =
+            vec![&mut osc2, &mut filter2, &mut trans2, &mut amp2, &mut delay2];
         let wrappers: Vec<Option<usize>> = nodes
             .iter()
-            .map(|&n| crate::jit::get_wrapper_for_node(n).map(|w| w as *const () as usize))
+            .map(|n| crate::jit::get_wrapper_for_node(&**n).map(|w| w as *const () as usize))
             .collect();
         let jit_chain = compile_chain(&wrappers).expect("JIT compilation failed");
 
-        // Build dynamic dispatch pointer layouts
-        let fat_ptrs: Vec<FatPtr> = nodes
-            .iter()
-            .map(|&n| {
-                // SAFETY: Transmuting trait object to/from fat pointer components.
-                // This is the standard way to decompose a trait object for JIT dispatch.
-                // `transmute_undefined_repr` is intentional: the JIT ABI marshals trait
-                // objects via their (data, vtable) fat-pointer layout.
-                #[expect(clippy::transmute_undefined_repr, reason = "JIT ABI marshals trait objects via their (data, vtable) fat-pointer layout; matches the Rust ABI")]
-                let (data, vtable) =
-                    unsafe { core::mem::transmute::<&dyn GraphNode, (*mut (), *mut ())>(n) };
-                FatPtr { data, vtable }
-            })
+        let mut node_slots = vec![None; nodes.len()];
+        let fat_ptrs: Vec<FatPtr> = node_slots
+            .iter_mut()
+            .zip(nodes.iter_mut())
+            .map(|(slot, n)| FatPtr::from_node_slot(slot, *n))
             .collect();
 
         let start_jit = std::time::Instant::now();

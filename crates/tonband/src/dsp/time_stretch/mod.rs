@@ -1,11 +1,11 @@
 //! Pitch-preserving time-stretching and pitch-shifting DSP suite (`no_std + alloc`):
-//! - [`PhaseVocoder`](crate::dsp::time_stretch::PhaseVocoder) & [`ElastiqueStretch`](crate::dsp::time_stretch::ElastiqueStretch): zero-RT-allocation streaming STFT stretchers with
+//! - [`PhaseVocoder`] & [`ElastiqueStretch`]: zero-RT-allocation streaming STFT stretchers with
 //!   Identity Phase Locking (IPL), fractional `f64` synthesis-hop accumulation, configurable
 //!   transient sensitivity, True-Envelope real-cepstrum formant preservation, and zero-allocation
 //!   stereo phase-locked block processing.
-//! - [`wsola_stretch_interleaved_f32`](crate::dsp::time_stretch::wsola_stretch_interleaved_f32) & [`wsola_stretch_pcm16_interleaved`](crate::dsp::time_stretch::wsola_stretch_pcm16_interleaved): multi-channel
+//! - [`wsola_stretch_interleaved_f32`] & [`wsola_stretch_pcm16_interleaved`]: multi-channel
 //!   correlation-aligned Waveform Similarity Overlap-Add (WSOLA) time-stretching.
-//! - [`time_stretch_interleaved_f32`](crate::dsp::time_stretch::time_stretch_interleaved_f32) & [`time_stretch_pcm16_interleaved`](crate::dsp::time_stretch::time_stretch_pcm16_interleaved): zero-latency
+//! - [`time_stretch_interleaved_f32`] & [`time_stretch_pcm16_interleaved`]: zero-latency
 //!   reflection-padded multi-channel offline / chunked time-stretcher with stereo inter-channel
 //!   phase locking and spectral-flux transient phase resets (`0.25×..=4.0×`).
 

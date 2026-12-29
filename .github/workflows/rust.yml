@@ -82,6 +82,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tona
+          cache-on-failure: true
 
       - name: Verify Cargo.lock wasm-bindgen version parity
         run: |
@@ -120,12 +121,121 @@ jobs:
           python3 -B scripts/verify_release_packages.py --fast
           rm -rf target/package
 
-      - name: Run tests (tonarack, tonarack-vut, e2e_tests)
+      - name: Check no_std compilation (Cortex-M4F & Cortex-M33, default & mcu-lite)
+        run: |
+          cargo check --manifest-path crates/tonband/Cargo.toml --lib --target thumbv7em-none-eabihf --no-default-features -j 4
+          cargo check --manifest-path crates/tonband/Cargo.toml --lib --target thumbv8m.main-none-eabihf --no-default-features -j 4
+          cargo check --manifest-path crates/tonband/Cargo.toml --lib --target thumbv8m.main-none-eabihf --no-default-features --features "embedded-dsp mcu-lite super-nodes" -j 4
+
+      - name: Check module, anti-mock, preset, unused-doc, skill, and static safety gates
+        run: |
+          python3 -B scripts/check_modules.py
+          python3 -B scripts/check_module_coverage.py
+          python3 -B scripts/check_no_studio_mocks.py
+          python3 -B scripts/check_preset_coverage.py
+          python3 -B scripts/check_unused_docs.py
+          python3 -B scripts/verify_skills.py
+          python3 scripts/find_unused_vars.py crates/tonarack/src
+          python3 scripts/find_unsafe.py crates --ignore-safe
+
+  test-tonarack:
+    name: Test (tonarack & e2e)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: tona
+
+    steps:
+      - name: Checkout tona
+        uses: actions/checkout@v4
+        with:
+          path: tona
+
+      - name: Free GitHub Actions runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift &
+          sudo rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL &
+          sudo rm -rf /usr/local/lib/android /usr/local/share/boost /usr/local/.ghcup &
+          if [ -n "${ANDROID_SDK_ROOT:-}" ]; then sudo rm -rf "${ANDROID_SDK_ROOT}" & fi
+          wait
+          df -h /
+
+      - name: Install Ubuntu audio, windowing, and Vulkan Lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            pkg-config \
+            libasound2-dev \
+            libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libvulkan1 \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            ffmpeg \
+            libclang-dev
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tona
+          cache-on-failure: true
+
+      - name: Run tests (tonarack, tonarack-vut, e2e_tests, vst3_clap_hosting)
         run: |
           df -h /
           cargo test -j 4 -p tonarack -p tonarack-vut -p e2e_tests -- --test-threads=2
-          cargo clean -p tonarack -p tonarack-vut -p e2e_tests
+          cargo build -j 4 -p tonarack --lib
+          cargo test -j 4 -p tonalang --test vst3_clap_hosting_test -- --test-threads=2
+          cargo clean -p tonarack -p tonarack-vut -p e2e_tests -p tonalang
           df -h /
+
+  test-tonalang:
+    name: Test (tonalang & studio-native)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: tona
+
+    steps:
+      - name: Checkout tona
+        uses: actions/checkout@v4
+        with:
+          path: tona
+
+      - name: Free GitHub Actions runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift &
+          sudo rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL &
+          sudo rm -rf /usr/local/lib/android /usr/local/share/boost /usr/local/.ghcup &
+          if [ -n "${ANDROID_SDK_ROOT:-}" ]; then sudo rm -rf "${ANDROID_SDK_ROOT}" & fi
+          wait
+          df -h /
+
+      - name: Install Ubuntu audio and Vulkan Lavapipe dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libasound2-dev \
+            libudev-dev \
+            libvulkan1 \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            ffmpeg
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tona
+          cache-on-failure: true
 
       - name: Run tests (tona-studio-native)
         run: |
@@ -137,9 +247,65 @@ jobs:
 
       - name: Run tests (tonalang)
         run: |
-          cargo test -j 4 -p tonalang -- --test-threads=2
+          cargo test -j 4 -p tonalang --lib --bins -- --test-threads=2
+          python3 scripts/run_tonalang_tests_batched.py --package tonalang --batch-size 25 --jobs 4 --test-threads 2 --exclude vst3_clap_hosting_test
           cargo clean -p tonalang
           df -h /
+
+  test-tonband-and-aot:
+    name: Test (tonband, vut, daemons & ARM AOT)
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    defaults:
+      run:
+        working-directory: tona
+
+    steps:
+      - name: Checkout tona
+        uses: actions/checkout@v4
+        with:
+          path: tona
+
+      - name: Free GitHub Actions runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/share/swift &
+          sudo rm -rf /opt/ghc /opt/hostedtoolcache/CodeQL &
+          sudo rm -rf /usr/local/lib/android /usr/local/share/boost /usr/local/.ghcup &
+          if [ -n "${ANDROID_SDK_ROOT:-}" ]; then sudo rm -rf "${ANDROID_SDK_ROOT}" & fi
+          wait
+          df -h /
+
+      - name: Install Ubuntu audio, windowing, and QEMU dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            cmake \
+            pkg-config \
+            libasound2-dev \
+            libjack-jackd2-dev \
+            libudev-dev \
+            libxkbcommon-dev \
+            libwayland-dev \
+            libx11-dev \
+            libxcursor-dev \
+            libxi-dev \
+            libxrandr-dev \
+            libvulkan1 \
+            libvulkan-dev \
+            mesa-vulkan-drivers \
+            libclang-dev \
+            qemu-user \
+            gcc-arm-linux-gnueabihf \
+            gcc-aarch64-linux-gnu \
+            libc6-dev-armhf-cross \
+            libc6-dev-arm64-cross
+          rustup target add arm-unknown-linux-gnueabihf aarch64-unknown-linux-gnu
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tona
+          cache-on-failure: true
 
       - name: Run tests (tonband, vut, and remaining workspace crates)
         run: |
@@ -155,35 +321,11 @@ jobs:
             rm -rf "crates/$c/target"
           done
 
-      - name: Run fast_math and minimal Pure-DSP tests
+      - name: Run fast_math, minimal Pure-DSP, and mcu-lite tests
         run: |
           cargo test --package tonband --no-default-features --lib --test fast_math_tests -j 4 -- --test-threads=2
-
-      - name: Check no_std compilation (Cortex-M4F & Cortex-M33)
-        run: |
-          cargo check --manifest-path crates/tonband/Cargo.toml --lib --target thumbv7em-none-eabihf --no-default-features -j 4
-          cargo check --manifest-path crates/tonband/Cargo.toml --lib --target thumbv8m.main-none-eabihf --no-default-features -j 4
-
-      - name: Check module, anti-mock, preset, unused-doc, skill, and static safety gates
-        run: |
-          python3 -B scripts/check_modules.py
-          python3 -B scripts/check_no_studio_mocks.py
-          python3 -B scripts/check_preset_coverage.py
-          python3 -B scripts/check_unused_docs.py
-          python3 -B scripts/verify_skills.py
-          python3 scripts/find_unused_vars.py crates/tonarack/src
-          python3 scripts/find_unsafe.py crates --ignore-safe
-
-      - name: Run Python QA and audio analysis tests
-        env:
-          PYTHONPATH: scripts
-        run: python3 -B -m pytest scripts/
-
-      - name: Install QEMU and ARM cross-compilers
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y qemu-user gcc-arm-linux-gnueabihf gcc-aarch64-linux-gnu libc6-dev-armhf-cross libc6-dev-arm64-cross
-          rustup target add arm-unknown-linux-gnueabihf aarch64-unknown-linux-gnu
+          cargo clippy --package tonband --lib --no-default-features --features "std mcu-lite" -j 4 -- -D warnings
+          cargo test --package tonband --no-default-features --features "std mcu-lite" --lib -j 4 -- --test-threads=2 drum_machine sinc_interp blep hybrid_trap_audit data_value::
 
       - name: Test AOT Patch Compilation (arm-unknown-linux-gnueabihf)
         run: |
@@ -251,6 +393,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tona
+          cache-on-failure: true
 
       - name: Check rustdoc without warnings across all 28 crates (25 workspace + 3 host daemons)
         env:
@@ -305,14 +448,19 @@ jobs:
           wait
           df -h /
 
-      - name: Install WASM build tools
+      - name: Install WASM build and Python QA tools
         run: |
           sudo apt-get update
           sudo apt-get install -y \
             pkg-config \
             libasound2-dev \
             binaryen \
-            wabt
+            wabt \
+            ffmpeg \
+            python3-pytest \
+            python3-yaml \
+            python3-numpy \
+            python3-scipy
 
       - name: Install wasm32 target
         run: rustup target add wasm32-unknown-unknown
@@ -321,6 +469,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tona
+          cache-on-failure: true
 
       - name: Install prebuilt wasm-bindgen-cli
         uses: taiki-e/install-action@v2
@@ -341,18 +490,23 @@ jobs:
         run: |
           npm run build:wasm:embed
           npm run build
-          python3 -B scripts/lint_hygiene.py --ts-only
 
       - name: TypeScript typecheck and Vitest suite
         run: |
           python3 -B scripts/lint_hygiene.py --ts-only
           npm run lint
-          npx tsc --noEmit
           npx vitest run
 
       - name: Verify tonband npm package tarball
         working-directory: tona/examples/web_embedding/pkg
         run: npm pack --dry-run
+
+      - name: Run Python QA and audio analysis tests
+        env:
+          PYTHONPATH: scripts
+        run: |
+          cargo build -j 4 -p tonalang --no-default-features --features "std,all_modules,super-nodes,time-stretch,flacenc,symphonia,native-codecs" --bin tona-measure
+          python3 -B -m pytest scripts/
 
       - name: Upload built tonband SDK package for browser E2E
         uses: actions/upload-artifact@v4
@@ -451,6 +605,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tona
+          cache-on-failure: true
 
       - name: Install prebuilt wasm-bindgen-cli
         uses: taiki-e/install-action@v2
@@ -530,6 +685,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tona
+          cache-on-failure: true
 
       - name: Install macOS build tools
         if: matrix.os == 'macos-latest'
@@ -564,18 +720,6 @@ jobs:
             rm -rf "crates/$c/target"
           done
 
-      - name: Build Windows FFI DLLs
-        if: matrix.os == 'windows-latest'
-        run: |
-          df -h .
-          cargo build --release -j 4 -p tonalang -p tona-studio-native --features tonalang/server,tonalang/mp3 --lib
-          mkdir -p target/debug target/ffi_dlls
-          cp target/release/tonalang.dll target/ffi_dlls/tonalang.dll
-          cp target/release/tona_studio_native.dll target/ffi_dlls/tona_studio_native.dll
-          cp target/ffi_dlls/*.dll target/debug/
-          rm -rf target/release
-          df -h .
-
       - name: Run core Rust lib tests on Windows
         if: matrix.os == 'windows-latest'
         run: |
@@ -587,25 +731,82 @@ jobs:
         run: |
           cargo test -j 4 -p tonalang --test release_licenses_and_readmes_test -- --test-threads=2
 
-      - name: Run tona-studio-native and m37_2 synthetic guards on Windows
-        if: matrix.os == 'windows-latest'
+  windows-flutter:
+    name: Windows FFI & Flutter
+    runs-on: windows-latest
+    timeout-minutes: 120
+    env:
+      TONA_VIDEO_BACKEND: wgpu
+      WGPU_BACKEND: dx12
+      WGPU_DX12_COMPILER: dxc
+    defaults:
+      run:
+        shell: bash
+        working-directory: tona
+
+    steps:
+      - name: Checkout tona
+        uses: actions/checkout@v4
+        with:
+          path: tona
+
+      - name: Add Windows SDK DXC (dxcompiler.dll) to PATH
+        run: |
+          dxc_dir=""
+          while IFS= read -r candidate; do
+            if [ -f "$candidate/dxcompiler.dll" ] && [ -f "$candidate/dxil.dll" ]; then
+              dxc_dir="$candidate"
+              break
+            fi
+          done < <(find "/c/Program Files (x86)/Windows Kits/10/bin" -maxdepth 2 -type d -name x64 2>/dev/null | sort -V -r)
+          if [ -z "$dxc_dir" ]; then
+            echo "ERROR: could not find Windows Kits dxcompiler.dll + dxil.dll"
+            find "/c/Program Files (x86)/Windows Kits/10/bin" -maxdepth 3 -name 'dx*.dll' 2>/dev/null || true
+            exit 1
+          fi
+          win_dxc_dir=$(cygpath -w "$dxc_dir")
+          echo "Using Windows SDK DXC from: $win_dxc_dir"
+          echo "$win_dxc_dir" >> "$GITHUB_PATH"
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+
+      - name: Cache Rust dependencies and build artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: tona
+          cache-on-failure: true
+
+      - name: Build Windows FFI DLLs
+        run: |
+          df -h .
+          cargo build --release -j 4 -p tonalang -p tona-studio-native --features tonalang/server,tonalang/mp3 --lib
+          mkdir -p target/debug target/ffi_dlls
+          cp target/release/tonalang.dll target/ffi_dlls/tonalang.dll
+          cp target/release/tona_studio_native.dll target/ffi_dlls/tona_studio_native.dll
+          cp target/ffi_dlls/*.dll target/debug/
+          rm -rf target/release
+          df -h .
+
+      - name: Run tona-studio-native, video FFI, and m37_2 synthetic guards on Windows
         run: |
           cargo test -j 4 -p tona-studio-native --lib --test native_push_test --test m37_1b_persistence_error_and_ui_session_test -- --test-threads=2
           cargo test -j 4 -p tona-studio-native --test m37_2_whole_repo_artifact_freshness_test guards_reject_synthetic_custom_section_byte_drift_and_stale_mtime -- --test-threads=2
-          cargo clean -p tona-studio-native
+          TONA_VIDEO_TRACE_STAGES=1 cargo test -j 4 -p tonalang --test video_stage_ffi_test -- --nocapture
+          cargo clean -p tona-studio-native -p tonalang
           mkdir -p target/debug
           cp target/ffi_dlls/*.dll target/debug/
           rm -rf target/ffi_dlls
           df -h .
 
       - name: Install prebuilt wasm-bindgen-cli on Windows
-        if: matrix.os == 'windows-latest'
         uses: taiki-e/install-action@v2
         with:
           tool: wasm-bindgen-cli@${{ env.WASM_BINDGEN_CLI_VERSION }}
 
       - name: Set up Node.js and build studio WASM bundles on Windows
-        if: matrix.os == 'windows-latest'
         uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -613,28 +814,36 @@ jobs:
           cache-dependency-path: tona/package-lock.json
 
       - name: Install npm dependencies and fast WASM pkg on Windows
-        if: matrix.os == 'windows-latest'
         run: |
           npm ci
           npm run build:wasm:fast
 
+      - name: Install ffmpeg on Windows
+        run: |
+          if ! command -v ffmpeg >/dev/null; then
+            choco install ffmpeg -y --no-progress
+            if ! command -v ffmpeg >/dev/null && [ -x /c/ProgramData/chocolatey/bin/ffmpeg.exe ]; then
+              export PATH="$PATH:/c/ProgramData/chocolatey/bin"
+              echo 'C:\ProgramData\chocolatey\bin' >> "$GITHUB_PATH"
+            fi
+          fi
+          ffmpeg -version
+
       - name: Set up Flutter on Windows
-        if: matrix.os == 'windows-latest'
         uses: subosito/flutter-action@v2
         with:
           channel: "stable"
           cache: true
 
       - name: Analyze and test Windows Tona
-        if: matrix.os == 'windows-latest'
         working-directory: tona/tona
         run: |
           flutter pub get
           flutter analyze --no-pub --no-fatal-infos --fatal-warnings
-          flutter test --concurrency=2 --timeout=180s
+          flutter test --no-pub -v --timeout=180s test/m55_video_stage_test.dart
+          flutter test --no-pub --concurrency=2 --timeout=180s --reporter=expanded
 
       - name: Build release Windows Tona
-        if: matrix.os == 'windows-latest'
         working-directory: tona/tona
         run: |
           flutter build windows --release

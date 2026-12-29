@@ -404,9 +404,10 @@ fn hermite_4pt_strided_fast(
     channels: usize,
     ch: usize,
 ) -> f32 {
-    if data.is_empty() || channels == 0 {
+    if data.is_empty() || channels == 0 || !frac.is_finite() {
         return 0.0;
     }
+    let frac = frac.clamp(0.0, 1.0);
     let total_frames = data.len() / channels;
     if total_frames == 0 {
         return 0.0;

@@ -89,8 +89,7 @@ impl LiteNoise {
         // Bit magic: convert 23 bits of random data into a float between 1.0 and 2.0
         let shifted = self.state_simd >> 9;
         let bits = shifted | u32x8::splat(0x3F80_0000);
-        // SAFETY: `u32x8` and `f32x8` have identical size/alignment; the bit pattern produces valid IEEE 754 floats in [1.0, 2.0).
-        let floats: f32x8 = unsafe { core::mem::transmute(bits) };
+        let floats: f32x8 = bytemuck::cast(bits);
 
         // Scale to -1.0 .. 1.0
         (floats - f32x8::splat(1.5)) * f32x8::splat(2.0)

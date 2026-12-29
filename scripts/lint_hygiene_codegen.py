@@ -213,7 +213,7 @@ def check_reference_docs_codegen() -> bool:
         "-p",
         "tonalang",
         "--features",
-        "server,dev-tools",
+        "dev-tools",
         "--bin",
         "gen_reference_docs",
         "--",
@@ -236,9 +236,24 @@ def check_reference_docs_codegen() -> bool:
             print(res.stdout.strip())
         if res.stderr:
             print(res.stderr.strip())
-        print(
-            "^^^ Reference docs out of date. Run `cargo run -p tonalang --features server,dev-tools --bin gen_reference_docs` to update."
+        combined = f"{res.stdout}\n{res.stderr}"
+        is_build_error = res.returncode == 101 and any(
+            marker in combined
+            for marker in (
+                "could not compile",
+                "failed to run custom build command",
+                "error[E",
+                "is not supported by the following packages",
+            )
         )
+        if is_build_error:
+            print(
+                "^^^ Failed to build `gen_reference_docs` (toolchain or system dependency error); fix the build error above before checking reference docs."
+            )
+        else:
+            print(
+                "^^^ Reference docs out of date. Run `cargo run -p tonalang --features dev-tools --bin gen_reference_docs` to update."
+            )
         return True
 
     print("  ✓ clean")

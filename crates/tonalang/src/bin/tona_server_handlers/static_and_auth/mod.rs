@@ -109,7 +109,7 @@ fn strip_weak_etag_prefix(tag: &str) -> &str {
 
 /// Evaluates `If-None-Match` against `effective_etag` using the RFC 9110 §13.1.2 / §8.8.3.2
 /// weak comparison function (stripping optional `W/` prefixes and matching comma-separated lists).
-fn if_none_match_satisfied(inm_header: &str, effective_etag: &str) -> bool {
+pub fn if_none_match_satisfied(inm_header: &str, effective_etag: &str) -> bool {
     let target = strip_weak_etag_prefix(effective_etag.trim());
     inm_header.split(',').any(|tok| {
         let candidate = tok.trim();
@@ -121,7 +121,7 @@ fn if_none_match_satisfied(inm_header: &str, effective_etag: &str) -> bool {
     })
 }
 
-fn joined_header_values(headers: &HeaderMap, name: &str) -> Option<String> {
+pub fn joined_header_values(headers: &HeaderMap, name: &str) -> Option<String> {
     let mut joined = String::new();
     for value in headers.get_all(name) {
         let Ok(text) = value.to_str() else {

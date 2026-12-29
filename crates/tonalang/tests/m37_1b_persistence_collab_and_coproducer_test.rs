@@ -578,6 +578,38 @@ fn encode_mock_gemini_payload(reply_text: &str) -> String {
     .expect("serialize MockGeminiGenerateResponse")
 }
 
+#[derive(Serialize)]
+struct MockOpenAiMessage<'a> {
+    role: &'static str,
+    content: &'a str,
+}
+
+#[derive(Serialize)]
+struct MockOpenAiChoice<'a> {
+    index: usize,
+    message: MockOpenAiMessage<'a>,
+    finish_reason: &'static str,
+}
+
+#[derive(Serialize)]
+struct MockOpenAiChatResponse<'a> {
+    choices: Vec<MockOpenAiChoice<'a>>,
+}
+
+fn encode_mock_openai_payload(reply_text: &str) -> String {
+    serde_json::to_string(&MockOpenAiChatResponse {
+        choices: vec![MockOpenAiChoice {
+            index: 0,
+            message: MockOpenAiMessage {
+                role: "assistant",
+                content: reply_text,
+            },
+            finish_reason: "stop",
+        }],
+    })
+    .expect("serialize MockOpenAiChatResponse")
+}
+
 struct EphemeralMockLlmServer {
     addr: std::net::SocketAddr,
     captured: Arc<Mutex<Vec<CapturedMockHttpReq>>>,
@@ -685,7 +717,12 @@ impl EphemeralMockLlmServer {
                         }
 
                         let reply_marker = format!("LOCKED_MOTIF_ACK_{turn_num}");
-                        let json_body = encode_mock_gemini_payload(&reply_marker);
+                        let is_openai = req_line.contains("/chat/completions");
+                        let json_body = if is_openai {
+                            encode_mock_openai_payload(&reply_marker)
+                        } else {
+                            encode_mock_gemini_payload(&reply_marker)
+                        };
                         let http_resp = if req_line.contains("streamGenerateContent") {
                             let sse = format!("data: {json_body}\n\n");
                             format!(
@@ -885,9 +922,10 @@ lead = Saw(cutoff: 1200hz)
         captured.len()
     );
     assert!(
-        captured[0].request_line.contains(custom_model),
-        "Turn 1 request path must target explicit model '{custom_model}', got: {}",
-        captured[0].request_line
+        captured[0].request_line.contains(custom_model) || captured[0].body.contains(custom_model),
+        "Turn 1 request must target explicit model '{custom_model}', got line='{}' body='{}'",
+        captured[0].request_line,
+        captured[0].body
     );
     assert!(
         captured[0].body.contains("[Context Clip ID: 42]")
@@ -993,4 +1031,79 @@ lead = Saw(cutoff: 1200hz)
     assert_eq!(parsed_http.backend, custom_model);
     assert!(parsed_http.text.contains("LOCKED_MOTIF_ACK_"));
     clear_coproducer_session_history("m37httpchat01");
+
+    // Part D: Exercise pure-Rust OpenAI `/v1/chat/completions` client directly (same path used
+    // on CI runners without a local agy-bridge CLI), including prompt mid-stream cancellation.
+    clear_coproducer_session_history("m37openaisess");
+    let openai_v1_url = format!("{}/v1", mock.base_url());
+    let oai_resp = studio.execute_command(StudioBridgeRequest::RunCoProducerAgent {
+        prompt: String::from("OpenAI v1 multi-turn test"),
+        mode: Some(AgentTaskMode::Compose),
+        source: Some(String::from("bpm: 120\n")),
+        session_hash: Some(String::from("m37openaisess")),
+        endpoint_url: Some(openai_v1_url),
+        model: Some(String::from(custom_model)),
+        context_clip_id: None,
+        request_id: Some(String::from("req_openai_1")),
+    });
+    match oai_resp {
+        StudioBridgeResponse::AgentReply {
+            agent_status,
+            reply,
+            model,
+            ..
+        } => {
+            assert_eq!(agent_status, "success", "OpenAI v1 turn failed: {reply}");
+            assert_eq!(model, custom_model);
+            assert!(
+                reply.contains("LOCKED_MOTIF_ACK_"),
+                "Unexpected OpenAI v1 reply: {reply}"
+            );
+        }
+        other => panic!("Expected AgentReply on OpenAI v1 turn, got: {other:?}"),
+    }
+    clear_coproducer_session_history("m37openaisess");
+
+    let oai_slow = EphemeralMockLlmServer::spawn(true);
+    let oai_slow_url = format!("{}/v1", oai_slow.base_url());
+    let oai_slow_captured = Arc::clone(&oai_slow.captured);
+    let oai_cancel_thread = thread::spawn(move || {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while Instant::now() < deadline {
+            let has_post = !oai_slow_captured
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .is_empty();
+            if has_post {
+                thread::sleep(Duration::from_millis(60));
+                if cancel_coproducer_session(Some("m37oaicancel"), Some("req_oai_cancel")) {
+                    return;
+                }
+            }
+            thread::sleep(Duration::from_millis(30));
+        }
+    });
+    let oai_cancel_start = Instant::now();
+    let oai_cancel_resp = studio.execute_command(StudioBridgeRequest::RunCoProducerAgent {
+        prompt: String::from("Slow OpenAI cancel test"),
+        mode: Some(AgentTaskMode::Compose),
+        source: Some(String::from("bpm: 120\n")),
+        session_hash: Some(String::from("m37oaicancel")),
+        endpoint_url: Some(oai_slow_url),
+        model: Some(String::from(custom_model)),
+        context_clip_id: None,
+        request_id: Some(String::from("req_oai_cancel")),
+    });
+    let oai_elapsed = oai_cancel_start.elapsed();
+    oai_cancel_thread.join().expect("join oai cancel thread");
+    assert!(
+        oai_elapsed < Duration::from_secs(5),
+        "OpenAI v1 cancellation must abort promptly (< 5s), took {oai_elapsed:?}"
+    );
+    match oai_cancel_resp {
+        StudioBridgeResponse::AgentReply { agent_status, .. } => {
+            assert_eq!(agent_status, "cancelled");
+        }
+        other => panic!("Expected cancelled OpenAI AgentReply, got: {other:?}"),
+    }
 }

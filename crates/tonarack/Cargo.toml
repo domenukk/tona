@@ -148,7 +148,8 @@ python = ["dep:pyo3"]
 vst3-export = ["dep:vst3"]
 
 [target.'cfg(all(not(target_arch = "wasm32"), not(miri)))'.dependencies]
-bevy = { version = "0.20.1", features = [] }
+# Keep Bevy's 2d/3d/ui default bundles while omitting `audio` (which would pull `rodio` and a duplicate `cpal`).
+bevy = { version = "0.20.1", default-features = false, features = ["2d", "3d", "ui"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 bevy = { version = "0.20.1", default-features = false, features = [

@@ -21,12 +21,15 @@ use tonalang::{
 
 use super::{
     AgentHttpContext, SampleUploadJsonRequest, SampleUploadSuccessResponse,
-    ServerStatusErrorResponse, add_hdr, attach_cors, extract_request_session_id, header_str,
-    json_response, non_empty_trimmed, raw_json_response, static_and_auth,
+    ServerSimpleErrorResponse, ServerStatusErrorResponse, add_hdr, attach_cors,
+    extract_request_session_id, header_str, json_response, non_empty_trimmed, raw_json_response,
+    resolve_request_peer_identity, static_and_auth,
 };
 
 const SHA256_HEX_LEN: usize = 64;
 const GLOBAL_BLOBS_SUBDIR: &str = "blobs";
+const STATUS_NOT_MODIFIED: u16 = 304;
+const HEADER_VALUE_IMMUTABLE_CAS: &str = "private, max-age=31536000, immutable";
 
 #[derive(serde::Serialize)]
 struct TonaBlobUploadResponse<'a> {
@@ -36,7 +39,7 @@ struct TonaBlobUploadResponse<'a> {
     deduplicated: bool,
 }
 
-fn percent_decode_query_component(raw: &str) -> String {
+pub fn percent_decode_query_component(raw: &str) -> String {
     let bytes = raw.as_bytes();
     let mut out = Vec::with_capacity(bytes.len());
     let mut idx = 0usize;
@@ -116,11 +119,20 @@ pub fn handle_tona_blob_upload(
 ) -> Response {
     let session_id = extract_request_session_id(headers, query, None);
     let rbac_session = session_id.as_deref().unwrap_or(DEFAULT_SERVER_SESSION_ID);
+    let peer_identity = match resolve_request_peer_identity(headers, query, None) {
+        Ok(id) => id,
+        Err(msg) => {
+            return json_response(
+                &ServerSimpleErrorResponse { error: &msg },
+                STATUS_BAD_REQUEST,
+            );
+        }
+    };
     let rest_auth = tonalang::collab::ws::extract_collab_rest_auth_context(headers, false);
     if let Err((status, err_json)) = tonalang::collab::ws::verify_http_write_rbac(
         ctx.collab_manager,
         rbac_session,
-        query,
+        &peer_identity.effective_query,
         "",
         &rest_auth,
     ) {
@@ -161,7 +173,14 @@ pub fn handle_tona_blob_upload(
         Ok(None) => BTreeSet::new(),
         Err(err) => {
             tracing::warn!(session_id = %sid, error = %err, "Failed reading session sample_cas_refs for quota check");
-            BTreeSet::new()
+            let msg = format!("Failed reading session metadata for quota check: {err}");
+            return json_response(
+                &ServerStatusErrorResponse {
+                    status: "error",
+                    message: &msg,
+                },
+                STATUS_INTERNAL_SERVER_ERROR,
+            );
         }
     };
 
@@ -204,6 +223,16 @@ pub fn handle_tona_blob_upload(
         .collab_manager
         .record_sample_cas_ref(&sid, &logical_key, expected_sha)
     {
+        if !deduplicated
+            && let Err(rm_err) = std::fs::remove_file(&global_blob_path)
+            && rm_err.kind() != std::io::ErrorKind::NotFound
+        {
+            tracing::warn!(
+                path = %global_blob_path.display(),
+                error = %rm_err,
+                "Failed removing orphaned CAS blob after manifest recording failure"
+            );
+        }
         let msg = format!("Failed recording session sample_cas_refs manifest entry: {err}");
         tracing::warn!(
             session_id = %sid,
@@ -328,6 +357,56 @@ pub fn handle_tona_blob_fetch(
             STATUS_NOT_FOUND,
         );
     };
+    let etag = format!("\"{expected_sha}\"");
+    if let Some(inm) = static_and_auth::joined_header_values(headers, "If-None-Match")
+        && static_and_auth::if_none_match_satisfied(&inm, &etag)
+    {
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() =
+            StatusCode::from_u16(STATUS_NOT_MODIFIED).unwrap_or(StatusCode::NOT_MODIFIED);
+        add_hdr(&mut resp, b"ETag", etag.as_bytes());
+        add_hdr(
+            &mut resp,
+            b"Cache-Control",
+            HEADER_VALUE_IMMUTABLE_CAS.as_bytes(),
+        );
+        static_and_auth::attach_nosniff(&mut resp);
+        attach_cors(&mut resp);
+        return resp;
+    }
+    if is_head {
+        let meta = match std::fs::metadata(&blob_path) {
+            Ok(m) => m,
+            Err(err) => {
+                let msg = format!("Failed to stat CAS blob '{expected_sha}': {err}");
+                return json_response(
+                    &ServerStatusErrorResponse {
+                        status: "error",
+                        message: &msg,
+                    },
+                    STATUS_INTERNAL_SERVER_ERROR,
+                );
+            }
+        };
+        let total_len = meta.len().to_string();
+        let mut resp = Response::new(Body::empty());
+        *resp.status_mut() = StatusCode::from_u16(STATUS_OK).unwrap_or(StatusCode::OK);
+        add_hdr(&mut resp, b"Content-Length", total_len.as_bytes());
+        add_hdr(
+            &mut resp,
+            HEADER_CONTENT_TYPE.as_bytes(),
+            tonalang::server_hardening::HEADER_CONTENT_TYPE_OCTET_STREAM.as_bytes(),
+        );
+        add_hdr(&mut resp, b"ETag", etag.as_bytes());
+        add_hdr(
+            &mut resp,
+            b"Cache-Control",
+            HEADER_VALUE_IMMUTABLE_CAS.as_bytes(),
+        );
+        static_and_auth::attach_nosniff(&mut resp);
+        attach_cors(&mut resp);
+        return resp;
+    }
     let bytes = match std::fs::read(&blob_path) {
         Ok(b) => b,
         Err(err) => {
@@ -352,12 +431,7 @@ pub fn handle_tona_blob_fetch(
         );
     }
     let total_len = bytes.len().to_string();
-    let body = if is_head {
-        Body::empty()
-    } else {
-        Body::from(bytes)
-    };
-    let mut resp = Response::new(body);
+    let mut resp = Response::new(Body::from(bytes));
     *resp.status_mut() = StatusCode::from_u16(STATUS_OK).unwrap_or(StatusCode::OK);
     add_hdr(&mut resp, b"Content-Length", total_len.as_bytes());
     add_hdr(
@@ -365,8 +439,12 @@ pub fn handle_tona_blob_fetch(
         HEADER_CONTENT_TYPE.as_bytes(),
         tonalang::server_hardening::HEADER_CONTENT_TYPE_OCTET_STREAM.as_bytes(),
     );
-    let etag = format!("\"{expected_sha}\"");
     add_hdr(&mut resp, b"ETag", etag.as_bytes());
+    add_hdr(
+        &mut resp,
+        b"Cache-Control",
+        HEADER_VALUE_IMMUTABLE_CAS.as_bytes(),
+    );
     static_and_auth::attach_nosniff(&mut resp);
     attach_cors(&mut resp);
     resp
@@ -405,14 +483,14 @@ fn sanitize_uploaded_sample_filename(raw_name: &str) -> String {
     sanitized
 }
 
-fn directory_regular_files_bytes(dir: &Path, exclude_filename: Option<&str>) -> u64 {
+fn directory_regular_files_bytes(
+    dir: &Path,
+    exclude_filename: Option<&str>,
+) -> Result<u64, std::io::Error> {
     let entries = match std::fs::read_dir(dir) {
         Ok(rd) => rd,
-        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return 0,
-        Err(err) => {
-            tracing::warn!(dir = %dir.display(), error = %err, "Failed scanning session sample upload directory for quota");
-            return 0;
-        }
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(0),
+        Err(err) => return Err(err),
     };
     let mut total = 0u64;
     for entry_res in entries {
@@ -439,7 +517,7 @@ fn directory_regular_files_bytes(dir: &Path, exclude_filename: Option<&str>) -> 
             }
         }
     }
-    total
+    Ok(total)
 }
 
 #[must_use]
@@ -486,11 +564,20 @@ pub fn handle_sample_upload(
     let body_sid = json_opt.as_ref().and_then(|dto| dto.session_id.as_deref());
     let session_id = extract_request_session_id(headers, query, body_sid);
     let rbac_session = session_id.as_deref().unwrap_or(DEFAULT_SERVER_SESSION_ID);
+    let peer_identity = match resolve_request_peer_identity(headers, query, None) {
+        Ok(id) => id,
+        Err(msg) => {
+            return json_response(
+                &ServerSimpleErrorResponse { error: &msg },
+                STATUS_BAD_REQUEST,
+            );
+        }
+    };
     let rest_auth = tonalang::collab::ws::extract_collab_rest_auth_context(headers, false);
     if let Err((status, err_json)) = tonalang::collab::ws::verify_http_write_rbac(
         ctx.collab_manager,
         rbac_session,
-        query,
+        &peer_identity.effective_query,
         json_text_opt.unwrap_or(""),
         &rest_auth,
     ) {
@@ -548,7 +635,14 @@ pub fn handle_sample_upload(
         Ok(None) => BTreeSet::new(),
         Err(err) => {
             tracing::warn!(session_id = %sid, error = %err, "Failed reading session sample_cas_refs for upload quota check");
-            BTreeSet::new()
+            let msg = format!("Failed reading session metadata for upload quota check: {err}");
+            return json_response(
+                &ServerStatusErrorResponse {
+                    status: "error",
+                    message: &msg,
+                },
+                STATUS_INTERNAL_SERVER_ERROR,
+            );
         }
     };
     if let Err(quota_err) = check_blob_disk_quota(
@@ -581,7 +675,20 @@ pub fn handle_sample_upload(
         }
     };
     let upload_dir = slot.session_studio_dir.join("samples").join("uploads");
-    let existing_upload_bytes = directory_regular_files_bytes(&upload_dir, Some(&sanitized));
+    let existing_upload_bytes = match directory_regular_files_bytes(&upload_dir, Some(&sanitized)) {
+        Ok(bytes) => bytes,
+        Err(err) => {
+            tracing::warn!(dir = %upload_dir.display(), error = %err, "Failed scanning session sample upload directory for quota");
+            let msg = format!("Failed scanning session sample upload directory for quota: {err}");
+            return json_response(
+                &ServerStatusErrorResponse {
+                    status: "error",
+                    message: &msg,
+                },
+                STATUS_INTERNAL_SERVER_ERROR,
+            );
+        }
+    };
     if existing_upload_bytes.saturating_add(audio_bytes.len() as u64)
         > ctx.blob_quota.max_session_bytes
     {

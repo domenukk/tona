@@ -11,7 +11,7 @@
 //!   compositions, or programmatic [`AnimatedVector`] timelines with exact `kurbo` arc-length
 //!   stroke trimming, cubic Bezier path morphing, perceptual `OKLab` color interpolation, reactive
 //!   `Signal<bool>` toggle morphs, `Signal<f32>` progress scrubbing, hover triggers, automatic
-//!   [`MotionPolicy`] support, and `VutAppThrottler` 0 Hz idle settle.
+//!   [`MotionPolicy`](vut_core::MotionPolicy) support, and `VutAppThrottler` 0 Hz idle settle.
 
 pub mod raster;
 pub mod systems;

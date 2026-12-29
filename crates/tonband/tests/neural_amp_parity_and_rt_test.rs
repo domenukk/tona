@@ -7,9 +7,7 @@ use std::{
 };
 
 use tonband::{
-    graph::{
-        AudioBufferPool, DataBatch, DataValue, GraphMessage, GraphNode, ProcessContext, Transport,
-    },
+    graph::{AudioBufferPool, DataValue, GraphMessage, GraphNode, ProcessContext, Transport},
     modules::neural_amp::{NamDspModel, NamLoadedMessage, NeuralAmpNode},
 };
 
@@ -143,7 +141,8 @@ fn neural_amp_zero_rt_alloc_across_oversampling_dual_mono_and_resampling() {
             in_buf.as_raw_mut()[i * 2] = 0.4 * phase.sin();
             in_buf.as_raw_mut()[i * 2 + 1] = -0.35 * phase.cos();
         }
-        let batch = DataBatch::new(vec![DataValue::Audio(in_buf)]);
+        let mut batch = pool.get_data_batch(1);
+        batch.push(DataValue::Audio(in_buf));
 
         ALLOC_COUNT.store(0, Ordering::SeqCst);
         DEALLOC_COUNT.store(0, Ordering::SeqCst);

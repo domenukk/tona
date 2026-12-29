@@ -1,4 +1,6 @@
-use std::net::UdpSocket;
+use std::net::{SocketAddr, UdpSocket};
+
+const MAX_UDP_DATAGRAM_BYTES: usize = 65_535;
 
 use bevy::prelude::*;
 use serde::{Deserialize, Serialize};
@@ -52,11 +54,15 @@ pub fn send_commands(
 ) {
     if let Some(net) = net {
         for command in outgoing.0.drain(..) {
-            // NOLINT: serde_json::to_vec of an owned NetworkCommand cannot realistically fail; the send_to error is handled by the error! below.
-            if let Ok(serialized) = serde_json::to_vec(&command)
-                && let Err(e) = net.socket.send_to(&serialized, &net.target_addr)
-            {
-                error!("Failed to send network command: {:?}", e);
+            match serde_json::to_vec(&command) {
+                Ok(serialized) => {
+                    if let Err(e) = net.socket.send_to(&serialized, &net.target_addr) {
+                        error!("Failed to send network command: {e:?}");
+                    }
+                }
+                Err(e) => {
+                    error!("Failed to serialize outgoing network command: {e}");
+                }
             }
         }
     } else {
@@ -67,18 +73,24 @@ pub fn send_commands(
 pub fn receive_commands(
     net: Option<Res<NetworkResource>>,
     mut incoming: ResMut<IncomingNetworkCommands>,
+    mut recv_buf: Local<Vec<u8>>,
 ) {
     if let Some(net) = net {
-        #[expect(
-            clippy::large_stack_arrays,
-            reason = "64 KiB max-UDP-datagram receive buffer is intentionally stack-allocated for the recv_from hot path"
-        )]
-        let mut buf = [0u8; 65535];
+        let Ok(expected_addr) = net.target_addr.parse::<SocketAddr>() else {
+            warn!(
+                "Ignoring incoming UDP network commands: invalid target_addr '{}'",
+                net.target_addr
+            );
+            return;
+        };
+        if recv_buf.len() != MAX_UDP_DATAGRAM_BYTES {
+            recv_buf.resize(MAX_UDP_DATAGRAM_BYTES, 0);
+        }
         loop {
-            match net.socket.recv_from(&mut buf) {
+            match net.socket.recv_from(&mut recv_buf) {
                 Ok((len, addr)) => {
-                    if addr.to_string() == net.target_addr {
-                        match serde_json::from_slice::<NetworkCommand>(&buf[..len]) {
+                    if addr == expected_addr {
+                        match serde_json::from_slice::<NetworkCommand>(&recv_buf[..len]) {
                             Ok(command) => incoming.0.push(command),
                             Err(err) => {
                                 warn!(

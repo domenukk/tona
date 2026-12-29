@@ -25,6 +25,7 @@ use super::{
     AGENT_CONFIG_REQUIRED_GUIDANCE, AGENT_STATUS_TOOLS, AgentCancelHttpRequest,
     AgentChatHttpRequest, AgentLintHttpRequest, AgentLintHttpResponse, AgentStatusResponse,
     CustomAgentEndpointPolicy, ServerSimpleErrorResponse, ServerStatusErrorResponse, StringOrU64,
+    blobs::percent_decode_query_component, check_explicit_main_code_mutation_allowed,
     extract_command_session_probe, extract_request_session_id, header_str, json_response,
     non_empty_trimmed, raw_json_response, try_parse_json_dto,
 };
@@ -65,26 +66,102 @@ struct AgentCancelHttpResponse<'a> {
     request_id: Option<&'a str>,
 }
 
-/// Appends `peer_id=<X-Tona-Peer-Id>` to `query` when the header is present and `query` does not
-/// already carry a `peer_id=` parameter so `resolve_http_effective_role` inspects registered roles.
-#[must_use]
-pub fn query_with_header_peer_id<'a>(headers: &HeaderMap, query: &'a str) -> Cow<'a, str> {
-    let Some(hdr_peer) = header_str(headers, HEADER_X_TONA_PEER_ID) else {
-        return Cow::Borrowed(query);
-    };
+/// Single-SSOT resolved peer identity and normalized query string shared by RBAC and track-lock
+/// checks across HTTP handlers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedRequestPeer<'a> {
+    pub peer_id: Option<String>,
+    pub effective_query: Cow<'a, str>,
+}
+
+fn percent_encode_query_value(raw: &str) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        if byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.' | b'~') {
+            out.push(byte as char);
+        } else {
+            out.push('%');
+            out.push(HEX[(byte >> 4) as usize] as char);
+            out.push(HEX[(byte & 0x0F) as usize] as char);
+        }
+    }
+    out
+}
+
+/// Resolves the caller's canonical `peer_id` from `X-Tona-Peer-Id`, query `peer_id=`, and an
+/// optional JSON body `peer_id`, ensuring RBAC and track-lock enforcement inspect the same peer.
+///
+/// # Errors
+/// Returns a descriptive error when `X-Tona-Peer-Id` contains query delimiters/control bytes,
+/// when duplicate `peer_id=` query parameters conflict, or when header and query `peer_id`
+/// values disagree.
+pub fn resolve_request_peer_identity<'a>(
+    headers: &HeaderMap,
+    query: &'a str,
+    body_peer: Option<&str>,
+) -> Result<ResolvedRequestPeer<'a>, String> {
+    let header_peer = header_str(headers, HEADER_X_TONA_PEER_ID)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+    if let Some(hp) = header_peer
+        && (hp.contains('&')
+            || hp.contains('=')
+            || hp.contains('#')
+            || hp.chars().any(char::is_control))
+    {
+        return Err(String::from("Invalid X-Tona-Peer-Id header"));
+    }
+
     let clean_q = query.strip_prefix('?').unwrap_or(query);
-    let already_has_peer = clean_q.split('&').any(|pair| {
-        pair.split_once('=')
-            .is_some_and(|(k, _)| k.trim().eq_ignore_ascii_case("peer_id"))
-    });
-    if already_has_peer {
-        return Cow::Borrowed(query);
+    let mut query_peer: Option<String> = None;
+    for pair in clean_q.split('&') {
+        if let Some((k, v)) = pair.split_once('=')
+            && k.trim().eq_ignore_ascii_case("peer_id")
+        {
+            let decoded = percent_decode_query_component(v);
+            if decoded.is_empty() {
+                continue;
+            }
+            if let Some(ref existing) = query_peer
+                && existing != &decoded
+            {
+                return Err(String::from("Conflicting peer_id query parameters"));
+            }
+            query_peer = Some(decoded);
+        }
     }
-    if clean_q.is_empty() {
-        Cow::Owned(format!("peer_id={hdr_peer}"))
+
+    if let (Some(hp), Some(qp)) = (header_peer, &query_peer)
+        && hp != qp
+    {
+        return Err(String::from(
+            "Conflicting peer_id between X-Tona-Peer-Id header and query parameter",
+        ));
+    }
+
+    let canonical = header_peer
+        .map(str::to_string)
+        .or_else(|| query_peer.clone())
+        .or_else(|| non_empty_trimmed(body_peer));
+
+    let effective_query = if query_peer.is_none()
+        && let Some(hp) = header_peer
+    {
+        let encoded = percent_encode_query_value(hp);
+        if clean_q.is_empty() {
+            Cow::Owned(format!("peer_id={encoded}"))
+        } else {
+            Cow::Owned(format!("{clean_q}&peer_id={encoded}"))
+        }
     } else {
-        Cow::Owned(format!("{clean_q}&peer_id={hdr_peer}"))
-    }
+        Cow::Borrowed(query)
+    };
+
+    Ok(ResolvedRequestPeer {
+        peer_id: canonical,
+        effective_query,
+    })
 }
 
 /// Resolves the effective [`SharedRoomAgentPolicy`] across persisted session policy, ALL
@@ -346,12 +423,16 @@ pub fn handle_agent_chat(
     };
     let session_id = extract_request_session_id(headers, query, dto.session_id.as_deref());
     let target_sid = session_id.as_deref().unwrap_or(DEFAULT_SERVER_SESSION_ID);
-    let effective_query = query_with_header_peer_id(headers, query);
+    let peer_identity =
+        match resolve_request_peer_identity(headers, query, probe.peer_id.as_deref()) {
+            Ok(id) => id,
+            Err(msg) => return json_response(&ServerSimpleErrorResponse { error: &msg }, 400),
+        };
     let rest_auth = tonalang::collab::ws::extract_collab_rest_auth_context(headers, false);
     let effective_role = match tonalang::collab::ws::resolve_http_effective_role(
         ctx.collab_manager,
         target_sid,
-        &effective_query,
+        &peer_identity.effective_query,
         body,
         &rest_auth,
     ) {
@@ -419,27 +500,6 @@ pub fn handle_agent_chat(
             }
         };
 
-    let pre_synced_slot = if let Some(ref explicit_code) = dto.code {
-        let slot = match ctx
-            .session_registry
-            .get_or_create_slot(session_id.as_deref())
-        {
-            Ok(s) => s,
-            Err(err) => {
-                return json_response(&ServerSimpleErrorResponse { error: &err }, 500);
-            }
-        };
-        sync_explicit_main_code_to_slot(
-            &slot,
-            ctx.collab_manager,
-            explicit_code,
-            "HTTP agent chat explicit code",
-        );
-        Some(slot)
-    } else {
-        None
-    };
-
     let raw_mode =
         non_empty_trimmed(dto.mode.as_deref()).unwrap_or_else(|| String::from("Compose"));
     if sanitized_endpoint.is_none() && tonalang::agent_tools::try_resolve_llm_endpoint().is_err() {
@@ -462,18 +522,38 @@ pub fn handle_agent_chat(
         );
     }
 
-    let slot = match pre_synced_slot {
-        Some(s) => s,
-        None => match ctx
-            .session_registry
-            .get_or_create_slot(session_id.as_deref())
-        {
-            Ok(s) => s,
-            Err(err) => {
-                return json_response(&ServerSimpleErrorResponse { error: &err }, 500);
-            }
-        },
+    let slot = match ctx
+        .session_registry
+        .get_or_create_slot(session_id.as_deref())
+    {
+        Ok(s) => s,
+        Err(err) => {
+            return json_response(&ServerSimpleErrorResponse { error: &err }, 500);
+        }
     };
+    if let Some(ref explicit_code) = dto.code {
+        if let Err(msg) = check_explicit_main_code_mutation_allowed(
+            explicit_code,
+            &slot,
+            ctx.collab_manager,
+            peer_identity.peer_id.as_deref(),
+            effective_role,
+        ) {
+            return json_response(
+                &ServerStatusErrorResponse {
+                    status: "forbidden",
+                    message: &msg,
+                },
+                STATUS_FORBIDDEN,
+            );
+        }
+        sync_explicit_main_code_to_slot(
+            &slot,
+            ctx.collab_manager,
+            explicit_code,
+            "HTTP agent chat explicit code",
+        );
+    }
 
     let is_shared_room = dto.shared_room == Some(true)
         || ctx.collab_manager.is_shared_collab_room(&slot.session_id)
@@ -569,12 +649,15 @@ pub fn handle_agent_cancel(
     let body_sid = parsed.as_ref().and_then(|p| p.session_id.as_deref());
     let effective_session_id = extract_request_session_id(headers, query, body_sid)
         .unwrap_or_else(|| String::from(DEFAULT_SERVER_SESSION_ID));
-    let effective_query = query_with_header_peer_id(headers, query);
+    let peer_identity = match resolve_request_peer_identity(headers, query, None) {
+        Ok(id) => id,
+        Err(msg) => return json_response(&ServerSimpleErrorResponse { error: &msg }, 400),
+    };
     let rest_auth = tonalang::collab::ws::extract_collab_rest_auth_context(headers, false);
     let effective_role = match tonalang::collab::ws::resolve_http_effective_role(
         collab_manager,
         &effective_session_id,
-        &effective_query,
+        &peer_identity.effective_query,
         body,
         &rest_auth,
     ) {

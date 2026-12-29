@@ -28,7 +28,7 @@ struct CachedLiveAgent {
 }
 
 struct LiveSessionRecord {
-    cancel_flag: std::sync::atomic::AtomicBool,
+    cancel_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     cancel_notify: tokio::sync::Notify,
     active_request_id: std::sync::Mutex<Option<String>>,
     history: std::sync::Mutex<Vec<CoProducerConversationTurn>>,
@@ -38,7 +38,7 @@ struct LiveSessionRecord {
 impl LiveSessionRecord {
     fn new() -> Self {
         Self {
-            cancel_flag: std::sync::atomic::AtomicBool::new(false),
+            cancel_flag: std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false)),
             cancel_notify: tokio::sync::Notify::new(),
             active_request_id: std::sync::Mutex::new(None),
             history: std::sync::Mutex::new(Vec::new()),
@@ -272,10 +272,7 @@ async fn run_openai_http_attempt<F>(
 where
     F: FnMut(&crate::agent_bootstrap::AgentStreamEvent),
 {
-    use std::sync::{
-        Arc,
-        atomic::{AtomicBool, Ordering},
-    };
+    use std::sync::{Arc, atomic::Ordering};
 
     if record.cancel_flag.load(Ordering::SeqCst) {
         return Err(String::from("Cancelled by user"));
@@ -290,7 +287,7 @@ where
         params.context_clip_id,
         &prior_history,
     )?;
-    let cancel_token = Arc::new(AtomicBool::new(false));
+    let cancel_token = Arc::clone(&record.cancel_flag);
     let cancel_token_for_client = Arc::clone(&cancel_token);
     let mut session = crate::agent_bootstrap::StreamingCoProducerSession::new(workspace.clone())
         .with_task_mode(params.task_mode)

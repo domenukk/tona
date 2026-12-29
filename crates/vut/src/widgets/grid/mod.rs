@@ -3,7 +3,7 @@
 //! Uses native Taffy `Display::Grid` (`RepeatedGridTrack::flex`) for exact equal-fraction tracks
 //! and supports live container-width auto-fitting (`Grid::min_column_width`), breakpoint maps
 //! (`Grid::adaptive_cards`), `4 dp` deadband hysteresis (zero edge jitter), and optional
-//! GPU-accelerated [`FlipLayout`](crate::animations::FlipLayout) card reflow (`Grid::animate_reflow`).
+//! GPU-accelerated [`FlipLayout`] card reflow (`Grid::animate_reflow`).
 
 use bevy::{
     ecs::hierarchy::ChildSpawnerCommands,

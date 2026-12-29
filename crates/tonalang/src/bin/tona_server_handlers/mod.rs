@@ -59,26 +59,6 @@ fn handle_tona_bridge_command(
         );
     }
     let is_read_only = is_read_only_bridge_command(&cmd);
-    let explicit_empty_agent_src =
-        if let tonalang::ffi::StudioBridgeRequest::RunCoProducerAgent { ref source, .. } = cmd {
-            if let Some(explicit_src) = source {
-                sync_explicit_main_code_to_slot(
-                    slot,
-                    ctx.collab_manager,
-                    explicit_src,
-                    "HTTP RunCoProducerAgent explicit source",
-                );
-            }
-            source.as_ref().filter(|s| s.trim().is_empty()).cloned()
-        } else {
-            None
-        };
-    let pre_agent_ws = matches!(
-        cmd,
-        tonalang::ffi::StudioBridgeRequest::RunCoProducerAgent { .. }
-    )
-    .then(|| slot.tool_session.workspace());
-    tonalang::agent_tools::sync_thread_workspace_session(&slot.tool_session);
     let mut is_shared_agent_cmd = false;
     if matches!(
         cmd,
@@ -126,6 +106,26 @@ fn handle_tona_bridge_command(
         is_shared_agent_cmd = ctx.collab_manager.is_shared_collab_room(&slot.session_id)
             || room_policy != SharedRoomAgentPolicy::Everyone;
     }
+    let explicit_empty_agent_src =
+        if let tonalang::ffi::StudioBridgeRequest::RunCoProducerAgent { ref source, .. } = cmd {
+            if let Some(explicit_src) = source {
+                sync_explicit_main_code_to_slot(
+                    slot,
+                    ctx.collab_manager,
+                    explicit_src,
+                    "HTTP RunCoProducerAgent explicit source",
+                );
+            }
+            source.as_ref().filter(|s| s.trim().is_empty()).cloned()
+        } else {
+            None
+        };
+    let pre_agent_ws = matches!(
+        cmd,
+        tonalang::ffi::StudioBridgeRequest::RunCoProducerAgent { .. }
+    )
+    .then(|| slot.tool_session.workspace());
+    tonalang::agent_tools::sync_thread_workspace_session(&slot.tool_session);
     let resp = with_server_plugin_sandbox(|| {
         with_proposal_only_workspace_tools(is_shared_agent_cmd, || {
             slot.studio_instance.execute_command(cmd)
@@ -220,26 +220,7 @@ fn handle_tona_bridge_command(
     json_response(&resp, 200)
 }
 
-fn extract_caller_peer_id(
-    headers: &HeaderMap,
-    query: &str,
-    body_peer: Option<&str>,
-) -> Option<String> {
-    if let Some(hdr) = header_str(headers, HEADER_X_TONA_PEER_ID) {
-        return Some(String::from(hdr));
-    }
-    let clean_q = query.strip_prefix('?').unwrap_or(query);
-    for pair in clean_q.split('&') {
-        if let Some((k, v)) = pair.split_once('=')
-            && k.trim().eq_ignore_ascii_case("peer_id")
-            && !v.trim().is_empty()
-        {
-            return Some(String::from(v.trim()));
-        }
-    }
-    non_empty_trimmed(body_peer)
-}
-
+#[cfg(test)]
 #[must_use]
 pub fn handle_tona_command(
     headers: &HeaderMap,
@@ -247,15 +228,30 @@ pub fn handle_tona_command(
     body: &str,
     ctx: &AgentHttpContext<'_>,
 ) -> Response {
+    handle_tona_command_with_parsed(headers, query, body, None, ctx)
+}
+
+#[must_use]
+pub fn handle_tona_command_with_parsed(
+    headers: &HeaderMap,
+    query: &str,
+    body: &str,
+    pre_parsed: Option<tonalang::ffi::StudioBridgeRequest>,
+    ctx: &AgentHttpContext<'_>,
+) -> Response {
     let probe = extract_command_session_probe(body);
     let body_session = probe.session_id.as_deref();
     let rbac_session = extract_request_session_id(headers, query, body_session);
-    let effective_query = query_with_header_peer_id(headers, query);
+    let peer_identity =
+        match resolve_request_peer_identity(headers, query, probe.peer_id.as_deref()) {
+            Ok(id) => id,
+            Err(msg) => return json_response(&ServerSimpleErrorResponse { error: &msg }, 400),
+        };
     let rest_auth = tonalang::collab::ws::extract_collab_rest_auth_context(headers, false);
     let effective_role = match tonalang::collab::ws::resolve_http_effective_role(
         ctx.collab_manager,
         rbac_session.as_deref().unwrap_or(DEFAULT_SERVER_SESSION_ID),
-        &effective_query,
+        &peer_identity.effective_query,
         body,
         &rest_auth,
     ) {
@@ -354,18 +350,21 @@ pub fn handle_tona_command(
         };
     }
 
-    let cmd = match serde_json::from_str::<tonalang::ffi::StudioBridgeRequest>(body) {
-        Ok(c) => c,
-        Err(err) => {
-            let msg = format!("Invalid StudioBridgeRequest JSON: {err}");
-            return json_response(
-                &ServerStatusErrorResponse {
-                    status: "error",
-                    message: &msg,
-                },
-                400,
-            );
-        }
+    let cmd = match pre_parsed {
+        Some(c) => c,
+        None => match serde_json::from_str::<tonalang::ffi::StudioBridgeRequest>(body) {
+            Ok(c) => c,
+            Err(err) => {
+                let msg = format!("Invalid StudioBridgeRequest JSON: {err}");
+                return json_response(
+                    &ServerStatusErrorResponse {
+                        status: "error",
+                        message: &msg,
+                    },
+                    400,
+                );
+            }
+        },
     };
 
     if let Some(role) = effective_role {
@@ -427,12 +426,11 @@ pub fn handle_tona_command(
             STATUS_FORBIDDEN,
         );
     }
-    let caller_peer_id = extract_caller_peer_id(headers, query, probe.peer_id.as_deref());
     if let Err(lock_msg) = check_bridge_command_track_locks(
         &cmd,
         &slot,
         ctx.collab_manager,
-        caller_peer_id.as_deref(),
+        peer_identity.peer_id.as_deref(),
         effective_role,
     ) {
         return json_response(
@@ -893,6 +891,231 @@ lead = PolySynth(cutoff: 1000hz)
                 .as_u16(),
             200,
             "ReadOnlyViewer must be allowed to execute IndependentAudition SetTrackSolo"
+        );
+    }
+
+    #[tokio::test]
+    async fn server_hardening_dispatch_events_agent_ordering_peer_id_and_cas_cache() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let collab = CollabSessionManager::with_storage(dir.path()).expect("collab storage");
+        let registry = SessionInstanceRegistry::new(dir.path().to_path_buf(), collab.clone());
+        let ctx = AgentHttpContext {
+            collab_manager: &collab,
+            session_registry: &registry,
+            endpoint_policy: CustomAgentEndpointPolicy::LoopbackOnly,
+            blob_quota: BlobQuotaConfig::default(),
+        };
+        let sid = "auditroom01";
+        let initial_code = r#"bpm: 120
+// role_lock: bass @alice
+bass = Saw()
+lead = Sine()
+"#;
+        let _seed = collab
+            .create_or_get_session(Some(sid), Some("Audit Room"), Some(initial_code))
+            .expect("create session");
+        collab
+            .set_peer_session_role(sid, "@jam", tonalang::collab::SessionRole::Jammer)
+            .expect("register jammer");
+        collab
+            .set_peer_session_role(
+                sid,
+                "@viewer",
+                tonalang::collab::SessionRole::ReadOnlyViewer,
+            )
+            .expect("register viewer");
+        collab
+            .set_peer_session_role(sid, "@bob", tonalang::collab::SessionRole::Producer)
+            .expect("register bob");
+
+        let mut jam_hdrs = HeaderMap::new();
+        jam_hdrs.insert("X-Tona-Peer-Id", "@jam".parse().expect("hdr"));
+        let mut disabled_hdrs = jam_hdrs.clone();
+        disabled_hdrs.insert("X-Tona-Agent-Room-Policy", "disabled".parse().expect("hdr"));
+
+        // 1. RunCoProducerAgent with Disabled policy and destructive source MUST NOT overwrite session.
+        let wipe_agent = r#"{"cmd":"run_co_producer_agent","prompt":"hi","source":"bpm: 120\n"}"#;
+        let resp = super::handle_tona_command(
+            &disabled_hdrs,
+            &format!("session_id={sid}"),
+            wipe_agent,
+            &ctx,
+        );
+        assert_eq!(resp.status().as_u16(), 403);
+        let after = collab
+            .get_session(sid)
+            .expect("get session")
+            .expect("session exists");
+        assert_eq!(after.source, initial_code);
+
+        // 2. Non-destructive RunCoProducerAgent with Disabled policy MUST also leave session untouched.
+        let mut bob_disabled = HeaderMap::new();
+        bob_disabled.insert("X-Tona-Peer-Id", "@bob".parse().expect("hdr"));
+        bob_disabled.insert("X-Tona-Agent-Room-Policy", "disabled".parse().expect("hdr"));
+        let edit_agent = r#"{"cmd":"run_co_producer_agent","prompt":"hi","source":"bpm: 128\n// role_lock: bass @alice\nbass = Saw()\nlead = Sine()\n"}"#;
+        let resp_edit = super::handle_tona_command(
+            &bob_disabled,
+            &format!("session_id={sid}"),
+            edit_agent,
+            &ctx,
+        );
+        assert_eq!(resp_edit.status().as_u16(), 403);
+        let after_edit = collab
+            .get_session(sid)
+            .expect("get session")
+            .expect("session exists");
+        assert_eq!(after_edit.source, initial_code);
+
+        // 3. handle_agent_chat without configured endpoint MUST NOT mutate session source.
+        if tonalang::agent_tools::try_resolve_llm_endpoint().is_err() {
+            let chat_body = format!(r#"{{"prompt":"hi","code":"bpm: 99\n","session_id":"{sid}"}}"#);
+            let chat_resp = handle_agent_chat(&jam_hdrs, "", &chat_body, &ctx);
+            assert_eq!(chat_resp.status().as_u16(), 200);
+            let after_chat = collab
+                .get_session(sid)
+                .expect("get session")
+                .expect("session exists");
+            assert_eq!(after_chat.source, initial_code);
+        }
+
+        // 4. DispatchStudioEvent Jammer bans (previously bypassed via `_ => false`).
+        for forbidden_event in [
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"delete_tracks","track_ids":["lead"]}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"create_project","name":"x"}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"switch_project","target_id":"x"}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"delete_project","target_id":"x"}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"save_project_as","name":"x"}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"rename_project","target_id":"x","name":"y"}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"import_tona_file","source":"bpm: 120\n"}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"set_track_role_lock","track_id":"bass","role":"@jam"}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"delete_section","name":"main"}}"#,
+        ] {
+            let r = super::handle_tona_command(
+                &jam_hdrs,
+                &format!("session_id={sid}"),
+                forbidden_event,
+                &ctx,
+            );
+            assert_eq!(
+                r.status().as_u16(),
+                403,
+                "Jammer must be blocked from {forbidden_event}"
+            );
+        }
+
+        // 5. DispatchStudioEvent ExportFlacAudio & ExportStemsZip are rate-limited.
+        for rl_json in [
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"export_flac_audio"}}"#,
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"export_stems_zip"}}"#,
+        ] {
+            let req: tonalang::ffi::StudioBridgeRequest =
+                serde_json::from_str(rl_json).expect("parse export event");
+            assert!(
+                req.is_server_rate_limited_render_command(),
+                "Expected rate-limited: {rl_json}"
+            );
+        }
+
+        // 6. DispatchStudioEvent track locks block @bob on @alice-locked `bass`, allow on `lead`.
+        let mut bob_hdrs = HeaderMap::new();
+        bob_hdrs.insert("X-Tona-Peer-Id", "@bob".parse().expect("hdr"));
+        let locked_ev = r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"set_track_volume","track_id":"bass","volume":0.5}}"#;
+        let locked_r =
+            super::handle_tona_command(&bob_hdrs, &format!("session_id={sid}"), locked_ev, &ctx);
+        assert_eq!(locked_r.status().as_u16(), 403);
+
+        let batch_locked_ev = r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"set_tracks_color","track_ids":["lead","bass"],"color_hex":"ff0000"}}"#;
+        let batch_r = super::handle_tona_command(
+            &bob_hdrs,
+            &format!("session_id={sid}"),
+            batch_locked_ev,
+            &ctx,
+        );
+        assert_eq!(batch_r.status().as_u16(), 403);
+
+        // 7. Conflicting or delimiter-injected peer_id is rejected with 400.
+        let conflict_r = super::handle_tona_command(
+            &bob_hdrs,
+            &format!("session_id={sid}&peer_id=@alice"),
+            r#"{"cmd":"get_studio_state"}"#,
+            &ctx,
+        );
+        assert_eq!(conflict_r.status().as_u16(), 400);
+
+        let mut bad_hdrs = HeaderMap::new();
+        bad_hdrs.insert("X-Tona-Peer-Id", "@bob&role=owner".parse().expect("hdr"));
+        let bad_r = super::handle_tona_command(
+            &bad_hdrs,
+            &format!("session_id={sid}"),
+            r#"{"cmd":"get_studio_state"}"#,
+            &ctx,
+        );
+        assert_eq!(bad_r.status().as_u16(), 400);
+
+        // 8. Blob upload honors X-Tona-Peer-Id for ReadOnlyViewer (403); GET/HEAD/If-None-Match 304.
+        let payload = b"RIFF_dummy_cas_blob_bytes";
+        let sha = tonalang::collab::compute_sha256_bytes_hex(payload);
+        let mut viewer_hdrs = HeaderMap::new();
+        viewer_hdrs.insert("X-Tona-Peer-Id", "@viewer".parse().expect("hdr"));
+        let denied_put = handle_tona_blob_upload(
+            &viewer_hdrs,
+            &sha,
+            &format!("session_id={sid}"),
+            payload,
+            &ctx,
+        );
+        assert_eq!(denied_put.status().as_u16(), 403);
+
+        let ok_put =
+            handle_tona_blob_upload(&bob_hdrs, &sha, &format!("session_id={sid}"), payload, &ctx);
+        assert_eq!(ok_put.status().as_u16(), 200);
+
+        let head_resp = handle_tona_blob_fetch(
+            &HeaderMap::new(),
+            &sha,
+            &format!("session_id={sid}"),
+            true,
+            &ctx,
+        );
+        assert_eq!(head_resp.status().as_u16(), 200);
+        assert_eq!(
+            head_resp
+                .headers()
+                .get("Content-Length")
+                .expect("Content-Length header")
+                .to_str()
+                .expect("utf8 Content-Length"),
+            payload.len().to_string().as_str()
+        );
+        assert!(
+            head_resp
+                .headers()
+                .get("Cache-Control")
+                .expect("Cache-Control header")
+                .to_str()
+                .expect("utf8 Cache-Control")
+                .contains("immutable")
+        );
+
+        let mut inm_hdrs = HeaderMap::new();
+        inm_hdrs.insert("If-None-Match", format!("\"{sha}\"").parse().expect("etag"));
+        let not_mod =
+            handle_tona_blob_fetch(&inm_hdrs, &sha, &format!("session_id={sid}"), false, &ctx);
+        assert_eq!(not_mod.status().as_u16(), 304);
+
+        // 9. BounceInPlace excessive duration is rejected by server command guard.
+        let slot = registry.get_or_create_slot(Some(sid)).expect("slot");
+        let mut huge_bounce: tonalang::ffi::StudioBridgeRequest = serde_json::from_str(
+            r#"{"cmd":"dispatch_studio_event","event":{"event_kind":"bounce_in_place","track_id":"lead","start_beat":0.0,"duration_beats":100000.0}}"#,
+        )
+        .expect("parse bounce");
+        assert!(
+            super::sanitize_server_bridge_command(
+                &mut huge_bounce,
+                &slot,
+                CustomAgentEndpointPolicy::LoopbackOnly
+            )
+            .is_err()
         );
     }
 }

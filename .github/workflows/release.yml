@@ -165,6 +165,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tona
+          cache-on-failure: true
 
       - name: Install pinned wasm-bindgen-cli
         uses: taiki-e/install-action@v2
@@ -299,6 +300,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tona
+          cache-on-failure: true
 
       - name: Install pinned wasm-bindgen-cli and just
         uses: taiki-e/install-action@v2
@@ -484,6 +486,7 @@ jobs:
         uses: Swatinem/rust-cache@v2
         with:
           workspaces: tona
+          cache-on-failure: true
 
       - name: Dry-run crates.io packaging across all 14 crates and Tier-1 publish check
         if: github.event_name != 'push'

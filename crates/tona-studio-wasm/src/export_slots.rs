@@ -26,7 +26,7 @@ pub struct BinaryExportSlotsDto {
 impl BinaryExportSlotsDto {
     /// Returns `true` when neither byte nor float slots were recorded.
     #[must_use]
-    pub fn is_empty(&self) -> bool {
+    pub const fn is_empty(&self) -> bool {
         self.bytes.is_empty() && self.floats.is_empty()
     }
 

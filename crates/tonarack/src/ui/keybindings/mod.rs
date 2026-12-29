@@ -772,8 +772,9 @@ fn handle_graph_edit_shortcuts(mut params: GraphEditShortcutParams) {
         }
         if has_undo {
             let batch_ids: Vec<NodeId> = targets.iter().map(|(_, nid, _)| *nid).collect();
-            let cmd = if batch_ids.len() == 1 {
-                let (_, nid, module_name) = targets.into_iter().next().unwrap();
+            let cmd = if batch_ids.len() == 1
+                && let Some((_, nid, module_name)) = targets.into_iter().next()
+            {
                 RemoveNodeCommand::new(nid, module_name, world_parent)
                     as Box<dyn crate::ui::undo::UndoCommand>
             } else {
