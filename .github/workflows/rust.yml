@@ -846,4 +846,7 @@ jobs:
       - name: Build release Windows Tona
         working-directory: tona/tona
         run: |
+          mkdir -p ../target/release
+          cp ../target/debug/tonalang.dll ../target/release/tonalang.dll
+          cp ../target/debug/tona_studio_native.dll ../target/release/tona_studio_native.dll
           flutter build windows --release
