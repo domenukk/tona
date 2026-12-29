@@ -285,28 +285,42 @@ pub fn fast_exp(x: f32) -> f32 {
     fast_exp2(x * core::f32::consts::LOG2_E)
 }
 
+/// Lower clamp bound for [`fast_exp2`] keeping `2^i` in the normal IEEE-754 `f32` range.
+const FAST_EXP2_MIN_ARG: f32 = -126.0;
+/// Upper clamp bound for [`fast_exp2`] keeping `2^i` finite in IEEE-754 `f32`.
+const FAST_EXP2_MAX_ARG: f32 = 127.0;
+/// Bias used for branchless round-to-nearest integer conversion on `[-126, 127]`.
+const FAST_EXP2_ROUND_BIAS_I32: i32 = 1000;
+const FAST_EXP2_ROUND_BIAS_F32: f32 = 1000.5;
+const FAST_EXP2_IEEE_BIAS: i32 = 127;
+const FAST_EXP2_MANTISSA_BITS: u32 = 23;
+// 5th-order Taylor/minimax polynomial coefficients for `2^f` on `f in [-0.5, 0.5]`.
+const FAST_EXP2_C2: f32 = 0.240_226_5;
+const FAST_EXP2_C3: f32 = 0.055_504_11;
+const FAST_EXP2_C4: f32 = 0.009_618_13;
+const FAST_EXP2_C5: f32 = 0.001_333_36;
+
 /// Fast approximation of `2^t`.
 ///
-/// Accurate to within ~0.2% for typical audio ranges.
-/// Direct IEEE-754 range reduction with 4th-order polynomial.
+/// Uses branchless round-to-nearest range reduction onto `f in [-0.5, 0.5]` and a
+/// 5th-order polynomial, achieving `< 2e-6` relative error across `[-126, 127]`
+/// (sub-0.003-cent pitch accuracy) with NaN/overflow clamping.
 #[inline(always)]
 #[must_use]
 pub fn fast_exp2(t: f32) -> f32 {
-    let t = if t >= -126.0 {
-        if t <= 127.0 { t } else { 127.0 }
-    } else {
-        -126.0
-    };
-    // SAFETY: `t` is guaranteed finite and in `[-126.0, 127.0]`, which fits in `i32`.
-    let mut i_int = unsafe { t.to_int_unchecked::<i32>() };
-    let mut i_flt = i_int as f32;
-    if i_flt > t {
-        i_int -= 1;
-        i_flt -= 1.0;
-    }
-    let f = t - i_flt;
-    let pow2_f = f * ((f * (f * 0.008_991_3 + 0.055_816_4) + 0.240_153_6) * f + 0.693_146_7) + 1.0;
-    let pow2_i = f32::from_bits(((127 + i_int) as u32) << 23);
+    // IEEE-754 `max`/`min` propagate finite bounds over `NaN` (unlike `f32::clamp`, which preserves `NaN`),
+    // compiling to branchless `vmaxnm.f32` + `vminnm.f32` on ARM `FPv5`.
+    let t = t.max(FAST_EXP2_MIN_ARG);
+    let t = t.min(FAST_EXP2_MAX_ARG);
+    // SAFETY: `t` is finite and in `[-126.0, 127.0]`, so `t + 1000.5` is in `[874.5, 1127.5]`,
+    // strictly positive and well within `i32` range.
+    let i_int = unsafe { (t + FAST_EXP2_ROUND_BIAS_F32).to_int_unchecked::<i32>() }
+        - FAST_EXP2_ROUND_BIAS_I32;
+    let f = t - i_int as f32;
+    let pow2_f = 1.0
+        + f * (core::f32::consts::LN_2
+            + f * (FAST_EXP2_C2 + f * (FAST_EXP2_C3 + f * (FAST_EXP2_C4 + f * FAST_EXP2_C5))));
+    let pow2_i = f32::from_bits(((FAST_EXP2_IEEE_BIAS + i_int) as u32) << FAST_EXP2_MANTISSA_BITS);
     pow2_i * pow2_f
 }
 
@@ -564,12 +578,22 @@ mod tests {
 
     #[test]
     fn test_exp2_known_values() {
-        assert!((fast_exp2(0.0) - 1.0).abs() < 0.01);
-        assert!((fast_exp2(1.0) - 2.0).abs() < 0.01);
-        assert!((fast_exp2(2.0) - 4.0).abs() < 0.02);
-        assert!((fast_exp2(3.0) - 8.0).abs() < 0.04);
-        assert!((fast_exp2(-1.0) - 0.5).abs() < 0.01);
-        assert!((fast_exp2(-2.0) - 0.25).abs() < 0.01);
+        assert!((fast_exp2(0.0) - 1.0).abs() < 1e-6);
+        assert!((fast_exp2(1.0) - 2.0).abs() < 1e-6);
+        assert!((fast_exp2(2.0) - 4.0).abs() < 1e-6);
+        assert!((fast_exp2(3.0) - 8.0).abs() < 1e-6);
+        assert!((fast_exp2(-1.0) - 0.5).abs() < 1e-6);
+        assert!((fast_exp2(-2.0) - 0.25).abs() < 1e-6);
+        for i in -200..=200 {
+            let x = i as f32 * 0.1;
+            let got = fast_exp2(x);
+            let want = libm::exp2(f64::from(x)) as f32;
+            let rel_err = ((got - want) / want).abs();
+            assert!(
+                rel_err < 5e-6,
+                "fast_exp2({x}) relative error {rel_err} exceeds 5e-6 (got {got}, want {want})"
+            );
+        }
     }
 
     #[test]

@@ -5,6 +5,7 @@ pub mod presets;
 #[cfg(feature = "simd")]
 mod simd_voices;
 mod stereo;
+pub mod syx;
 
 use alloc::{vec, vec::Vec};
 

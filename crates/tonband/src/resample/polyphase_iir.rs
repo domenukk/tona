@@ -146,6 +146,168 @@ fn step_allpass_branch_4_sanitized(x: f32, coeffs: &[f32; 4], states: &mut [f32;
     step_allpass_4_fast(x, coeffs, states)
 }
 
+/// Steps `N` cascaded first-order allpass sections in registers.
+#[inline(always)]
+fn step_allpass_n<const N: usize>(mut x: f32, coeffs: &[f32; N], states: &mut [f32; N]) -> f32 {
+    for i in 0..N {
+        let a = coeffs[i];
+        let y = a * x + states[i];
+        states[i] = x - a * y;
+        x = y;
+    }
+    x
+}
+
+#[cfg(not(any(target_os = "none", feature = "mcu-lite")))]
+#[inline(always)]
+fn flush_allpass_states_n<const N: usize>(states: &mut [f32; N]) {
+    for s in states {
+        *s = flush_denormal(*s);
+    }
+}
+
+/// Const-generic zero-allocation 2x polyphase allpass half-band IIR upsampler (`N` allpass
+/// sections per branch).
+///
+/// Works directly with [`HIIR_OUTER_STAGE_COEFFS_A0`]/`A1` (`N = 2`),
+/// [`HIIR_2X_STAGE_COEFFS_A0`]/`A1` (`N = 3`), or [`HIIR_2X_CAUER4_COEFFS_A0`]/`A1` (`N = 4`).
+/// Keeps coefficients and states in local registers across block loops and omits redundant
+/// software denormal flushing when hardware FTZ (`target_os = "none"` / `mcu-lite`) is active.
+#[derive(Debug, Clone, Copy)]
+pub struct HalfBandUpsampler<const N: usize> {
+    a0: [f32; N],
+    a1: [f32; N],
+    s0: [f32; N],
+    s1: [f32; N],
+}
+
+impl<const N: usize> HalfBandUpsampler<N> {
+    /// Creates a new zero-initialized 2x half-band upsampler with branch coefficients `(a0, a1)`.
+    #[inline]
+    #[must_use]
+    pub const fn new(a0: [f32; N], a1: [f32; N]) -> Self {
+        Self {
+            a0,
+            a1,
+            s0: [0.0; N],
+            s1: [0.0; N],
+        }
+    }
+
+    /// Resets both allpass branch state arrays to zero.
+    #[inline]
+    pub const fn reset(&mut self) {
+        self.s0 = [0.0; N];
+        self.s1 = [0.0; N];
+    }
+
+    /// Upsamples one sample into two 2x-rate samples `(even, odd)`.
+    #[inline(always)]
+    pub fn process(&mut self, x: f32) -> (f32, f32) {
+        (
+            step_allpass_n(x, &self.a0, &mut self.s0),
+            step_allpass_n(x, &self.a1, &mut self.s1),
+        )
+    }
+
+    /// Upsamples `input` into `out` (`2 * input.len()` samples), keeping states in local registers.
+    /// Outlined on bare-metal MCUs (`target_os = "none"`) so multiple callers share one compact
+    /// `.ram_text` loop rather than duplicating the allpass cascade per call site.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    pub fn process_block(&mut self, input: &[f32], out: &mut [f32]) {
+        let (a0, a1) = (self.a0, self.a1);
+        let (mut s0, mut s1) = (self.s0, self.s1);
+        for (&x, pair) in input.iter().zip(out.as_chunks_mut::<2>().0.iter_mut()) {
+            pair[0] = step_allpass_n(x, &a0, &mut s0);
+            pair[1] = step_allpass_n(x, &a1, &mut s1);
+        }
+        #[cfg(not(any(target_os = "none", feature = "mcu-lite")))]
+        {
+            flush_allpass_states_n(&mut s0);
+            flush_allpass_states_n(&mut s1);
+        }
+        self.s0 = s0;
+        self.s1 = s1;
+    }
+}
+
+/// Const-generic zero-allocation 2x polyphase allpass half-band IIR downsampler (`N` allpass
+/// sections per branch).
+///
+/// Works directly with [`HIIR_OUTER_STAGE_COEFFS_A0`]/`A1` (`N = 2`),
+/// [`HIIR_2X_STAGE_COEFFS_A0`]/`A1` (`N = 3`), or [`HIIR_2X_CAUER4_COEFFS_A0`]/`A1` (`N = 4`).
+#[derive(Debug, Clone, Copy)]
+pub struct HalfBandDownsampler<const N: usize> {
+    a0: [f32; N],
+    a1: [f32; N],
+    s0: [f32; N],
+    s1: [f32; N],
+}
+
+impl<const N: usize> HalfBandDownsampler<N> {
+    /// Creates a new zero-initialized 2x half-band downsampler with branch coefficients `(a0, a1)`.
+    #[inline]
+    #[must_use]
+    pub const fn new(a0: [f32; N], a1: [f32; N]) -> Self {
+        Self {
+            a0,
+            a1,
+            s0: [0.0; N],
+            s1: [0.0; N],
+        }
+    }
+
+    /// Resets both allpass branch state arrays to zero.
+    #[inline]
+    pub const fn reset(&mut self) {
+        self.s0 = [0.0; N];
+        self.s1 = [0.0; N];
+    }
+
+    /// Downsamples one `(even, odd)` 2x-rate pair into one base-rate sample scaled by `scale`.
+    #[inline(always)]
+    pub fn process_scaled(&mut self, even: f32, odd: f32, scale: f32) -> f32 {
+        (0.5 * scale)
+            * (step_allpass_n(odd, &self.a0, &mut self.s0)
+                + step_allpass_n(even, &self.a1, &mut self.s1))
+    }
+
+    /// Downsamples one `(even, odd)` 2x-rate pair into one base-rate sample.
+    #[inline(always)]
+    pub fn process(&mut self, even: f32, odd: f32) -> f32 {
+        self.process_scaled(even, odd, 1.0)
+    }
+
+    /// Downsamples `input` into `out` (`input.len() / 2` samples), keeping states in local registers.
+    #[inline(always)]
+    pub fn process_block(&mut self, input: &[f32], out: &mut [f32]) {
+        self.process_scaled_block(input, 1.0, out);
+    }
+
+    /// Downsamples `input` by 2x while applying gain `scale`, keeping states in local registers.
+    /// Outlined on bare-metal MCUs (`target_os = "none"`) so multiple callers share one compact
+    /// `.ram_text` loop rather than duplicating the allpass cascade per call site.
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[cfg_attr(not(target_os = "none"), inline)]
+    pub fn process_scaled_block(&mut self, input: &[f32], scale: f32, out: &mut [f32]) {
+        let (a0, a1) = (self.a0, self.a1);
+        let (mut s0, mut s1) = (self.s0, self.s1);
+        let half_scale = 0.5 * scale;
+        for (pair, dst) in input.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
+            *dst = half_scale
+                * (step_allpass_n(pair[1], &a0, &mut s0) + step_allpass_n(pair[0], &a1, &mut s1));
+        }
+        #[cfg(not(any(target_os = "none", feature = "mcu-lite")))]
+        {
+            flush_allpass_states_n(&mut s0);
+            flush_allpass_states_n(&mut s1);
+        }
+        self.s0 = s0;
+        self.s1 = s1;
+    }
+}
+
 /// Zero-allocation 2x Polyphase Allpass Half-Band IIR Upsampler.
 #[derive(Debug, Clone, Copy)]
 pub struct PolyphaseIirUpsampler {
@@ -791,5 +953,51 @@ mod tests {
                 "Passband ripple at {pass_hz} Hz is {gain_db:.5} dB, expected <= 0.05 dB"
             );
         }
+    }
+
+    #[test]
+    fn test_generic_halfband_n3_stopband_and_scaled_block() {
+        let base_sr = 48_000.0_f32;
+        let os_sr = base_sr * 2.0;
+        let n_out = 2_048usize;
+        let warmup = 256usize;
+        let mut up = HalfBandUpsampler::new(HIIR_2X_STAGE_COEFFS_A0, HIIR_2X_STAGE_COEFFS_A1);
+        let mut down = HalfBandDownsampler::new(HIIR_2X_STAGE_COEFFS_A0, HIIR_2X_STAGE_COEFFS_A1);
+        let mut in_1x = alloc::vec![0.0_f32; n_out];
+        let mut mid_2x = alloc::vec![0.0_f32; n_out * 2];
+        let mut out_1x = alloc::vec![0.0_f32; n_out];
+        for (n, s) in in_1x.iter_mut().enumerate() {
+            let t = n as f64 / f64::from(base_sr);
+            *s = (core::f64::consts::TAU * 1_000.0 * t).sin() as f32;
+        }
+        up.process_block(&in_1x, &mut mid_2x);
+        down.process_scaled_block(&mid_2x, 0.5, &mut out_1x);
+        let mut in_sq = 0.0_f64;
+        let mut out_sq = 0.0_f64;
+        for n in warmup..n_out {
+            in_sq += f64::from(in_1x[n]) * f64::from(in_1x[n]);
+            out_sq += f64::from(out_1x[n]) * f64::from(out_1x[n]);
+        }
+        let ratio = (out_sq / in_sq).sqrt();
+        assert!(
+            (ratio - 0.5).abs() < 0.01,
+            "Scaled 0.5 roundtrip gain expected ~0.5, got {ratio}"
+        );
+
+        down.reset();
+        let mut stop_in = alloc::vec![0.0_f32; n_out * 2];
+        for (m, s) in stop_in.iter_mut().enumerate() {
+            let t = m as f64 / f64::from(os_sr);
+            *s = (core::f64::consts::TAU * 36_000.0 * t).sin() as f32;
+        }
+        down.process_block(&stop_in, &mut out_1x);
+        let max_alias = out_1x[warmup..]
+            .iter()
+            .fold(0.0_f32, |a, &v| a.max(v.abs()));
+        let atten_db = 20.0 * max_alias.max(1e-12).log10();
+        assert!(
+            atten_db <= -60.0,
+            "3-stage HIIR stopband at 36 kHz aliased at {atten_db:.2} dBFS"
+        );
     }
 }

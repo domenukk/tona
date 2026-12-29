@@ -1,9 +1,13 @@
 use alloc::vec::Vec;
 
 pub mod dag_pool;
+pub mod fixed_chain;
 pub use dag_pool::{
     DEADLINE_CHECK_STRIDE, DEFAULT_PARALLEL_DEADLINE_RATIO, DagBuildError, DagSchedule,
     DagTaskNode, MAX_SPIN_ITERATIONS, MIN_PARALLEL_DEADLINE_MICROS, ParallelExecStatus,
+};
+pub use fixed_chain::{
+    CpuCyclePeak, DEFAULT_CYCLE_PEAK_HOLD_BLOCKS, FixedChain, FixedChainConfig, SlotMailbox,
 };
 pub mod types;
 pub use types::*;

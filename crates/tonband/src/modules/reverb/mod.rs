@@ -59,8 +59,11 @@ use crate::{
 };
 
 const DEFAULT_SAMPLE_RATE: f32 = DEFAULT_REVERB_SAMPLE_RATE_HZ;
-/// Power-of-two pre-delay and early-reflection ring size (`65,536` hosted, `32,768` bare-metal).
-pub const PRE_DELAY_SIZE: usize = if cfg!(target_os = "none") {
+/// Power-of-two pre-delay and early-reflection ring size (`65,536` hosted, `16,384` under
+/// bare-metal `mcu-lite` covering full 200 ms + ER at 48 kHz, `32,768` other bare-metal).
+pub const PRE_DELAY_SIZE: usize = if cfg!(all(target_os = "none", feature = "mcu-lite")) {
+    16_384
+} else if cfg!(target_os = "none") {
     32_768
 } else {
     65_536

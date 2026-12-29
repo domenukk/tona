@@ -56,6 +56,61 @@ pub fn soft_clip(x: f32) -> f32 {
     if x >= 0.0 { limited } else { -limited }
 }
 
+/// Knee threshold where the smooth cubic saturator [`cubic_sat`] reaches `±1.0` with zero slope.
+pub const CUBIC_SAT_KNEE: f32 = 1.5;
+/// Cubic saturation coefficient `4 / 27` giving `cubic_sat(±1.5) = ±1.0` and `cubic_sat'(0) = 1.0`.
+pub const CUBIC_SAT_COEFF: f32 = 4.0 / 27.0;
+/// Threshold below which [`cubic_sat_adaa`] evaluates the midpoint instead of dividing by `x - prev`.
+const CUBIC_SAT_ADAA_EPS: f32 = 1.0e-4;
+const CUBIC_SAT_ADAA_HALF: f32 = 0.5;
+const CUBIC_SAT_ADAA_QUARTER_COEFF: f32 = 0.25 * CUBIC_SAT_COEFF;
+
+/// Branchless smooth cubic soft clipper: unit slope at `0`, reaches exact `±1.0` at `±1.5`,
+/// zero divisions (compiles to `vminnm`/`vmaxnm` on ARM `FPv5` and `minss`/`maxss` on x86).
+#[inline(always)]
+#[must_use]
+pub fn cubic_sat(x: f32) -> f32 {
+    let c = x.clamp(-CUBIC_SAT_KNEE, CUBIC_SAT_KNEE);
+    c - CUBIC_SAT_COEFF * c * c * c
+}
+
+/// First antiderivative `F(x) = ∫_0^x cubic_sat(t) dt` used by [`cubic_sat_adaa`].
+#[inline(always)]
+#[must_use]
+pub fn cubic_sat_antiderivative(x: f32) -> f32 {
+    let c = x.clamp(-CUBIC_SAT_KNEE, CUBIC_SAT_KNEE);
+    let c2 = c * c;
+    c2 * (CUBIC_SAT_ADAA_HALF - CUBIC_SAT_ADAA_QUARTER_COEFF * c2)
+        + (x.abs() - CUBIC_SAT_KNEE).max(0.0)
+}
+
+/// First-order Antiderivative Anti-Aliasing (ADAA1) cubic soft clipper.
+///
+/// Computes the exact average `(F(x) - F(prev)) / (x - prev)` using a division-free
+/// algebraic closed form whenever both consecutive samples remain inside `[-1.5, 1.5]`
+/// or saturate on the same side, falling back to the general antiderivative quotient
+/// only on samples that cross `±1.5`.
+#[inline(always)]
+pub fn cubic_sat_adaa(x: f32, prev: &mut f32) -> f32 {
+    let a = x;
+    let b = *prev;
+    *prev = x;
+    let aa = a.abs();
+    let ab = b.abs();
+    if aa <= CUBIC_SAT_KNEE && ab <= CUBIC_SAT_KNEE {
+        (a + b) * (CUBIC_SAT_ADAA_HALF - CUBIC_SAT_ADAA_QUARTER_COEFF * (a * a + b * b))
+    } else if aa > CUBIC_SAT_KNEE && ab > CUBIC_SAT_KNEE && (a > 0.0) == (b > 0.0) {
+        if a > 0.0 { 1.0 } else { -1.0 }
+    } else {
+        let d = a - b;
+        if d.abs() > CUBIC_SAT_ADAA_EPS {
+            (cubic_sat_antiderivative(a) - cubic_sat_antiderivative(b)) / d
+        } else {
+            cubic_sat(b + CUBIC_SAT_ADAA_HALF * d)
+        }
+    }
+}
+
 /// 4-point, 3rd-order Hermite interpolation.
 /// y0, y1, y2, y3 are samples at indices -1, 0, 1, 2. x is fraction in [0, 1).
 #[inline]
@@ -271,6 +326,45 @@ mod tests {
                 127 - i,
                 w[127 - i]
             );
+        }
+    }
+
+    #[test]
+    fn test_cubic_sat_and_adaa_identities() {
+        assert_eq!(cubic_sat(0.0), 0.0);
+        assert!((cubic_sat(CUBIC_SAT_KNEE) - 1.0).abs() < 1e-6);
+        assert!((cubic_sat(-CUBIC_SAT_KNEE) + 1.0).abs() < 1e-6);
+        assert!((cubic_sat(10.0) - 1.0).abs() < 1e-6);
+        assert!((cubic_sat(-10.0) + 1.0).abs() < 1e-6);
+
+        // Verify antiderivative finite difference matches cubic_sat across the knee
+        let h = 1.0e-3_f32;
+        for i in -30..=30 {
+            let x = i as f32 * 0.1;
+            let deriv =
+                (cubic_sat_antiderivative(x + h) - cubic_sat_antiderivative(x - h)) / (2.0 * h);
+            assert!(
+                (deriv - cubic_sat(x)).abs() < 1e-3,
+                "dF/dx at {x}: got {deriv}, expected {}",
+                cubic_sat(x)
+            );
+        }
+
+        // Verify ADAA1 closed-form matches general antiderivative quotient inside knee,
+        // across knee crossings, and in saturation.
+        let mut prev = 0.0_f32;
+        for &sample in &[0.0_f32, 0.4, 1.2, 2.5, 4.0, -0.3, -2.2, -3.5, 0.0] {
+            let p_before = prev;
+            let out = cubic_sat_adaa(sample, &mut prev);
+            assert!(out.is_finite() && (-1.0001..=1.0001).contains(&out));
+            if (sample - p_before).abs() > 1e-3 {
+                let want = (cubic_sat_antiderivative(sample) - cubic_sat_antiderivative(p_before))
+                    / (sample - p_before);
+                assert!(
+                    (out - want).abs() < 1e-5,
+                    "ADAA mismatch for {p_before} -> {sample}: got {out}, want {want}"
+                );
+            }
         }
     }
 }

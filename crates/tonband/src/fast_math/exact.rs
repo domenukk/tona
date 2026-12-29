@@ -83,6 +83,70 @@ const LN_ODD_C5: f32 = 0.200_001_43;
 const LN_ODD_C7: f32 = 0.142_816_19;
 const LN_ODD_C9: f32 = 0.112_308_5;
 
+/// Maximum `x / y` integer quotient representable exactly in `f32` (`2^24`).
+const FMOD_EXACT_QUOTIENT_LIMIT: f32 = 16_777_216.0;
+
+/// Hardware-FPU `sqrt(x)` on single-precision `f32` (`vsqrt.f32` on ARM Cortex-M4F/M33
+/// `eabihf`, `sqrtss`/`fsqrt` on `std`, `libm::sqrtf` fallback elsewhere).
+#[inline(always)]
+#[must_use]
+pub fn sqrt_f32(x: f32) -> f32 {
+    #[cfg(all(target_arch = "arm", target_os = "none", target_abi = "eabihf"))]
+    {
+        let r: f32;
+        // SAFETY: `vsqrt.f32` is a pure register-to-register VFP/FPv5 instruction on hard-float ARM.
+        unsafe {
+            core::arch::asm!(
+                "vsqrt.f32 {0}, {1}",
+                out(sreg) r,
+                in(sreg) x,
+                options(pure, nomem, nostack),
+            );
+        }
+        r
+    }
+    #[cfg(all(
+        feature = "std",
+        not(all(target_arch = "arm", target_os = "none", target_abi = "eabihf"))
+    ))]
+    {
+        f32::sqrt(x)
+    }
+    #[cfg(all(
+        not(feature = "std"),
+        not(all(target_arch = "arm", target_os = "none", target_abi = "eabihf"))
+    ))]
+    {
+        libm::sqrtf(x)
+    }
+}
+
+/// Fast pure-`f32` remainder `x mod y` for bounded non-negative `x` and positive `y`.
+///
+/// Uses hardware `vcvt.u32.f32` for `0 <= x / y < 2^24`, avoiding `libm::fmodf` and
+/// software 64-bit integer division (`__aeabi_uldivmod`) on bare-metal MCUs.
+/// Returns `0.0` for non-positive or non-finite inputs, or when `x / y >= 2^24`.
+#[inline(always)]
+#[must_use]
+pub fn fmod_pos_f32(x: f32, y: f32) -> f32 {
+    if x.is_nan() || x <= 0.0 || y.is_nan() || y <= 0.0 {
+        return 0.0;
+    }
+    let q_raw = x / y;
+    if q_raw.is_nan() || q_raw >= FMOD_EXACT_QUOTIENT_LIMIT {
+        return 0.0;
+    }
+    let q = (q_raw as u32) as f32;
+    let r = x - q * y;
+    if r.is_nan() || r <= 0.0 {
+        0.0
+    } else if r >= y {
+        r - y
+    } else {
+        r
+    }
+}
+
 /// Pure-`f32` hardware-FPU `floor(x)` (`vcvt`/`vselgt.f32` on ARMv8-M `FPv5-SP-D16`,
 /// `0` `libm::floorf` software bit-twiddling calls).
 #[inline(always)]
@@ -581,5 +645,37 @@ mod tests {
         assert!(ceil_f32(f32::NAN).is_nan());
         assert!(trunc_f32(f32::NAN).is_nan());
         assert!(round_f32(f32::NAN).is_nan());
+    }
+
+    #[test]
+    fn sqrt_and_fmod_pos_match_reference() {
+        for &x in &[0.0_f32, 0.25, 1.0, 2.0, 9.0, 144.0, 12345.678] {
+            let got = sqrt_f32(x);
+            let want = libm::sqrtf(x);
+            assert!(
+                (got - want).abs() <= f32::EPSILON * want.max(1.0) * 2.0,
+                "sqrt_f32({x}): got {got}, want {want}"
+            );
+        }
+        assert!(sqrt_f32(-1.0).is_nan());
+
+        let cases = [
+            (0.0_f32, 96.0_f32),
+            (13.5, 96.0),
+            (96.0, 96.0),
+            (287.25, 96.0),
+            (10_000.75, 384.0),
+        ];
+        for &(x, y) in &cases {
+            let got = fmod_pos_f32(x, y);
+            let want = libm::fmodf(x, y);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "fmod_pos_f32({x}, {y}): got {got}, want {want}"
+            );
+        }
+        assert_eq!(fmod_pos_f32(-5.0, 10.0), 0.0);
+        assert_eq!(fmod_pos_f32(5.0, 0.0), 0.0);
+        assert_eq!(fmod_pos_f32(f32::NAN, 10.0), 0.0);
     }
 }

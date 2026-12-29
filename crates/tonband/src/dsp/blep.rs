@@ -178,6 +178,26 @@ pub const fn effective_phase_inc(dt: f32) -> f32 {
     dt.clamp(BLEP_MIN_PHASE_INC, BLEP_MAX_PHASE_INC)
 }
 
+/// Two-point quadratic `PolyBLEP` residual directly on a 32-bit wrapping phase accumulator.
+///
+/// `phase` is the post-increment phase (`0..=u32::MAX`), `inc` is the per-sample increment
+/// (`(dt * 2^32) as u32`), and `inc_x2` is `inc << 1` (precomputed once per block).
+/// Executes a single wrapping add + compare on the non-edge fast path (99%+ of samples) and
+/// only performs floating-point division on the two samples straddling the discontinuity.
+#[inline(always)]
+#[must_use]
+pub fn poly_blep_u32(phase: u32, inc: u32, inc_x2: u32) -> f32 {
+    if inc == 0 || phase.wrapping_add(inc) >= inc_x2 {
+        return 0.0;
+    }
+    if phase < inc {
+        let t = phase as f32 / inc as f32;
+        return t + t - t * t - 1.0;
+    }
+    let t = -(0_u32.wrapping_sub(phase) as f32) / inc as f32;
+    t * t + t + t + 1.0
+}
+
 /// Classic two-point quadratic `PolyBLEP` residual for high pitches (`0.125 < dt < 0.5`) or
 /// narrow pulse widths where the `±4`-sample septic window would overlap adjacent edges.
 #[inline]
@@ -428,6 +448,26 @@ mod tests {
             "just before the edge it is positive"
         );
         assert_eq!(bipolar_blep(0.5, dt), 0.0);
+    }
+
+    #[test]
+    fn poly_blep_u32_matches_two_point_bipolar_blep() {
+        let dt = 0.01_f32;
+        let inc = (dt * 4_294_967_296.0) as u32;
+        let inc_x2 = inc << 1;
+        assert_eq!(poly_blep_u32(0x8000_0000, inc, inc_x2), 0.0);
+        assert_eq!(poly_blep_u32(0, 0, 0), 0.0);
+        for &t in &[
+            0.001_f32, 0.0025, 0.005, 0.009, 0.25, 0.5, 0.991, 0.995, 0.999,
+        ] {
+            let phase = (f64::from(t) * 4_294_967_296.0) as u32;
+            let got = poly_blep_u32(phase, inc, inc_x2);
+            let want = two_point_bipolar_blep(t, dt);
+            assert!(
+                (got - want).abs() < 1e-4,
+                "poly_blep_u32(t={t}): got {got}, want {want}"
+            );
+        }
     }
 
     #[cfg(feature = "simd")]

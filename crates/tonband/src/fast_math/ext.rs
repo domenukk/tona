@@ -52,14 +52,7 @@ impl FastMathExt for f32 {
         if self <= 0.0 {
             return 0.0;
         }
-        #[cfg(feature = "std")]
-        {
-            Self::sqrt(self)
-        }
-        #[cfg(not(feature = "std"))]
-        {
-            libm::sqrtf(self)
-        }
+        crate::fast_math::sqrt_f32(self)
     }
 
     #[inline]
@@ -206,7 +199,7 @@ impl MissingFloatExt for f32 {
     }
     #[inline]
     fn exp(self) -> Self {
-        libm::expf(self)
+        crate::fast_math::exp2_exact_f32(self * core::f32::consts::LOG2_E)
     }
     #[inline]
     fn exp2(self) -> Self {
@@ -226,11 +219,11 @@ impl MissingFloatExt for f32 {
     }
     #[inline]
     fn log10(self) -> Self {
-        libm::log10f(self)
+        crate::fast_math::log2_exact_f32(self) * core::f32::consts::LOG10_2
     }
     #[inline]
     fn sqrt(self) -> Self {
-        libm::sqrtf(self)
+        crate::fast_math::sqrt_f32(self)
     }
     #[inline]
     fn max(self, other: Self) -> Self {

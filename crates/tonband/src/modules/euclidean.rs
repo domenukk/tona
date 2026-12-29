@@ -135,6 +135,44 @@ pub fn generate_euclidean_into(k: usize, n: usize, pattern: &mut [bool; 32]) {
     }
 }
 
+/// Zero-allocation canonical downbeat-aligned Euclidean rhythm generator.
+///
+/// Places the first pulse on step `0` whenever `hits > 0`, producing canonical musical
+/// downbeat patterns (`E(3,8) = X..x..x.`, `E(4,16) = X...X...X...X...`,
+/// `E(5,16) = X..x..x..x..x...`) without requiring callers to post-rotate by `+1`.
+/// Writes `steps.min(pattern.len())` entries and clears any trailing elements in `pattern`.
+pub fn generate_euclidean_downbeat_into(hits: usize, steps: usize, pattern: &mut [bool]) {
+    generate_euclidean_rotated_into(hits, steps, 0, pattern);
+}
+
+/// Zero-allocation downbeat-aligned Euclidean rhythm generator with clockwise step `rotation`.
+///
+/// Step `i` reads canonical step `(i + steps - (rotation % steps)) % steps`.
+/// Writes `steps.min(pattern.len())` entries and clears any trailing elements in `pattern`.
+pub fn generate_euclidean_rotated_into(
+    hits: usize,
+    steps: usize,
+    rotation: usize,
+    pattern: &mut [bool],
+) {
+    let active = steps.min(pattern.len());
+    if active == 0 || hits == 0 {
+        pattern.fill(false);
+        return;
+    }
+    if hits >= steps {
+        pattern[..active].fill(true);
+        pattern[active..].fill(false);
+        return;
+    }
+    let rot = rotation % steps;
+    for (i, slot) in pattern.iter_mut().take(active).enumerate() {
+        let canonical = (i + steps - rot) % steps;
+        *slot = (canonical * hits) % steps < hits;
+    }
+    pattern[active..].fill(false);
+}
+
 /// Generates a vector of Euclidean rhythm booleans for a given number of hits and steps.
 #[must_use]
 pub fn generate_euclidean(hits: usize, steps: usize) -> Vec<bool> {
@@ -623,6 +661,31 @@ mod tests {
         assert!(
             (node.steps - original_steps).abs() < 1e-6,
             "Unrelated message should not change node state"
+        );
+    }
+
+    #[test]
+    fn test_generate_euclidean_downbeat_and_rotated() {
+        let mut pat = [false; 16];
+        // Cuban tresillo E(3, 8): X..x..x.
+        generate_euclidean_downbeat_into(3, 8, &mut pat);
+        assert_eq!(
+            &pat[..8],
+            &[true, false, false, true, false, false, true, false]
+        );
+        assert!(pat[8..].iter().all(|&b| !b));
+
+        // 4-on-the-floor E(4, 16): X...X...X...X...
+        generate_euclidean_downbeat_into(4, 16, &mut pat);
+        for (i, &hit) in pat.iter().enumerate() {
+            assert_eq!(hit, i % 4 == 0, "E(4,16) step {i}");
+        }
+
+        // Rotated E(3, 8) by +1 shifts downbeat to step 1: .X..x..x
+        generate_euclidean_rotated_into(3, 8, 1, &mut pat);
+        assert_eq!(
+            &pat[..8],
+            &[false, true, false, false, true, false, false, true]
         );
     }
 }

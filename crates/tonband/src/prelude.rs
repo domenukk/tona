@@ -33,6 +33,7 @@ pub use crate::{
     EmbeddedModularGraph, EmbeddedModuleDescriptor, EmbeddedModuleSummary, GraphNode, MidiEvent,
     NodeDefinition, NodeId, ParamEnum, PortDefinition, ProcessContext, TimedMidiEvent, audio_node,
     embedded_graph::{EmbeddedParameterDescriptor, EmbeddedPortDescriptor},
+    engine::fixed_chain::{CpuCyclePeak, FixedChain, FixedChainConfig, SlotMailbox},
     graph::{ParameterDefinition, PortType},
     modules::ModuleRegistry,
 };

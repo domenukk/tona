@@ -7,8 +7,72 @@ const X86_MXCSR_FTZ_DAZ_MASK: u32 = 0x8040;
 const AARCH64_FPCR_FZ_MASK: u64 = 1 << 24;
 
 /// ARM Cortex-M FPSCR Flush-to-Zero bit (bit 24).
-#[cfg(all(not(miri), target_arch = "arm"))]
+#[cfg(all(not(miri), target_arch = "arm", target_abi = "eabihf"))]
 const ARM_FPSCR_FZ_MASK: u32 = 1 << 24;
+
+/// ARMv7-M / ARMv8-M Floating-Point Default Status Control Register (`FPDSCR`),
+/// applied automatically to newly stacked FPU exception contexts (ISRs).
+#[cfg(all(
+    not(miri),
+    target_arch = "arm",
+    target_os = "none",
+    target_abi = "eabihf"
+))]
+const ARM_FPDSCR_ADDR: usize = 0xE000_EF3C;
+
+/// Permanently enables hardware Flush-to-Zero (and Denormals-Are-Zero on x86_64)
+/// on the calling thread or bare-metal CPU core.
+///
+/// On bare-metal hard-float ARM Cortex-M (`target_os = "none"`, `target_abi = "eabihf"`),
+/// this sets both `FPSCR.FZ` (active thread context) and `FPDSCR.FZ` (default FPU state
+/// inherited by audio DMA interrupts), so decaying filter and reverb tails never stall on
+/// software subnormal emulation.
+pub fn enable_flush_to_zero() {
+    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    {
+        let mut mxcsr: u32 = 0;
+        // SAFETY: Reading MXCSR via `stmxcsr` into a valid stack `u32` is safe on x86_64 SSE2+.
+        unsafe {
+            core::arch::asm!("stmxcsr [{}]", in(reg) &raw mut mxcsr);
+        }
+        let new_mxcsr = mxcsr | X86_MXCSR_FTZ_DAZ_MASK;
+        // SAFETY: Writing MXCSR with FTZ/DAZ bits set is safe on x86_64 SSE2+.
+        unsafe {
+            core::arch::asm!("ldmxcsr [{}]", in(reg) &raw const new_mxcsr);
+        }
+    }
+    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    {
+        let mut fpcr: u64 = 0;
+        // SAFETY: Reading FPCR is safe in AArch64 user mode.
+        unsafe {
+            core::arch::asm!("mrs {}, fpcr", out(reg) fpcr);
+        }
+        let new_fpcr = fpcr | AARCH64_FPCR_FZ_MASK;
+        // SAFETY: Setting the FZ bit in FPCR is safe in AArch64 user mode.
+        unsafe {
+            core::arch::asm!("msr fpcr, {}", in(reg) new_fpcr);
+        }
+    }
+    #[cfg(all(not(miri), target_arch = "arm", target_abi = "eabihf"))]
+    {
+        let mut fpscr: u32;
+        // SAFETY: Reading and updating FPSCR.FZ is safe on hard-float ARM targets.
+        unsafe {
+            core::arch::asm!("vmrs {}, fpscr", out(reg) fpscr);
+            core::arch::asm!("vmsr fpscr, {}", in(reg) fpscr | ARM_FPSCR_FZ_MASK);
+        }
+        #[cfg(target_os = "none")]
+        {
+            let fpdscr = ARM_FPDSCR_ADDR as *mut u32;
+            // SAFETY: `FPDSCR` at `0xE000_EF3C` controls only default FPU rounding/FTZ
+            // behavior for newly stacked exception frames on ARMv7-M / ARMv8-M with FPU.
+            unsafe {
+                fpdscr.write_volatile(fpdscr.read_volatile() | ARM_FPSCR_FZ_MASK);
+            }
+        }
+    }
+}
 
 /// RAII guard to enable Flush-to-Zero and Denormals-Are-Zero modes.
 pub struct ScopedFlushDenormal {
@@ -16,7 +80,7 @@ pub struct ScopedFlushDenormal {
     old_mxcsr: u32,
     #[cfg(all(not(miri), target_arch = "aarch64"))]
     old_fpcr: u64,
-    #[cfg(all(not(miri), target_arch = "arm"))]
+    #[cfg(all(not(miri), target_arch = "arm", target_abi = "eabihf"))]
     old_fpscr: u32,
 }
 
@@ -27,7 +91,7 @@ impl core::fmt::Debug for ScopedFlushDenormal {
         d.field("old_mxcsr", &self.old_mxcsr);
         #[cfg(all(not(miri), target_arch = "aarch64"))]
         d.field("old_fpcr", &self.old_fpcr);
-        #[cfg(all(not(miri), target_arch = "arm"))]
+        #[cfg(all(not(miri), target_arch = "arm", target_abi = "eabihf"))]
         d.field("old_fpscr", &self.old_fpscr);
         d.finish()
     }
@@ -44,7 +108,11 @@ impl ScopedFlushDenormal {
     /// and returns an RAII guard that restores the prior floating-point control register on drop.
     #[cfg(all(
         not(miri),
-        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_abi = "eabihf")
+        )
     ))]
     #[must_use]
     pub fn new() -> Self {
@@ -76,15 +144,15 @@ impl ScopedFlushDenormal {
             }
             Self { old_fpcr: fpcr }
         }
-        #[cfg(target_arch = "arm")]
+        #[cfg(all(target_arch = "arm", target_abi = "eabihf"))]
         {
             let mut fpscr: u32;
-            // SAFETY: Reading FPSCR is safe on ARM Cortex-M with hardware FPU.
+            // SAFETY: Reading FPSCR is safe on ARM targets with hardware FPU.
             unsafe {
                 core::arch::asm!("vmrs {}, fpscr", out(reg) fpscr);
             }
             let new_fpscr = fpscr | ARM_FPSCR_FZ_MASK;
-            // SAFETY: Setting the FZ bit in FPSCR is safe on ARM Cortex-M with hardware FPU.
+            // SAFETY: Setting the FZ bit in FPSCR is safe on ARM targets with hardware FPU.
             unsafe {
                 core::arch::asm!("vmsr fpscr, {}", in(reg) new_fpscr);
             }
@@ -93,10 +161,14 @@ impl ScopedFlushDenormal {
     }
 
     /// Returns a no-op denormal guard on architectures without user-accessible FTZ/DAZ registers
-    /// (e.g., `wasm32`) or under Miri.
+    /// (e.g., `wasm32`, soft-float ARM) or under Miri.
     #[cfg(not(all(
         not(miri),
-        any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "arm")
+        any(
+            target_arch = "x86_64",
+            target_arch = "aarch64",
+            all(target_arch = "arm", target_abi = "eabihf")
+        )
     )))]
     #[must_use]
     pub const fn new() -> Self {
@@ -120,9 +192,9 @@ impl Drop for ScopedFlushDenormal {
                 core::arch::asm!("msr fpcr, {}", in(reg) self.old_fpcr);
             }
         }
-        #[cfg(all(not(miri), target_arch = "arm"))]
+        #[cfg(all(not(miri), target_arch = "arm", target_abi = "eabihf"))]
         {
-            // SAFETY: Restoring the previously saved FPSCR value is safe on ARM Cortex-M.
+            // SAFETY: Restoring the previously saved FPSCR value is safe on hard-float ARM.
             unsafe {
                 core::arch::asm!("vmsr fpscr, {}", in(reg) self.old_fpscr);
             }

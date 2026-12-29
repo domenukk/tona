@@ -63,7 +63,26 @@ fn biquad_sincos(rad: BiquadReal) -> (BiquadReal, BiquadReal) {
 #[cfg(target_os = "none")]
 #[inline(always)]
 fn biquad_sincos(rad: BiquadReal) -> (BiquadReal, BiquadReal) {
-    crate::fast_math::sincos_exact_f32(rad)
+    // `half_omega = PI * clean_freq / clean_sr` is clamped to `[0, 0.495 * PI] < PI/2`,
+    // so mirroring around `PI/4` reduces directly to `[0, PI/4]` with `< 3.1e-7` max error
+    // (full `f32` precision) and zero multi-quadrant range-reduction code bloat in `.ram_text`.
+    const SIN_C3: f32 = -1.0 / 6.0;
+    const SIN_C5: f32 = 1.0 / 120.0;
+    const SIN_C7: f32 = -1.0 / 5_040.0;
+    const COS_C2: f32 = -0.5;
+    const COS_C4: f32 = 1.0 / 24.0;
+    const COS_C6: f32 = -1.0 / 720.0;
+    const COS_C8: f32 = 1.0 / 40_320.0;
+    let swap = rad > core::f32::consts::FRAC_PI_4;
+    let u = if swap {
+        core::f32::consts::FRAC_PI_2 - rad
+    } else {
+        rad
+    };
+    let u2 = u * u;
+    let s = u * (1.0 + u2 * (SIN_C3 + u2 * (SIN_C5 + u2 * SIN_C7)));
+    let c = 1.0 + u2 * (COS_C2 + u2 * (COS_C4 + u2 * (COS_C6 + u2 * COS_C8)));
+    if swap { (c, s) } else { (s, c) }
 }
 
 #[cfg(not(target_os = "none"))]
@@ -75,7 +94,7 @@ fn biquad_pow10(exp: BiquadReal) -> BiquadReal {
 #[cfg(target_os = "none")]
 #[inline(always)]
 fn biquad_pow10(exp: BiquadReal) -> BiquadReal {
-    libm::powf(10.0, exp)
+    crate::fast_math::fast_exp2(exp * core::f32::consts::LOG2_10)
 }
 
 #[cfg(not(target_os = "none"))]
@@ -87,7 +106,7 @@ fn biquad_sqrt(x: BiquadReal) -> BiquadReal {
 #[cfg(target_os = "none")]
 #[inline(always)]
 fn biquad_sqrt(x: BiquadReal) -> BiquadReal {
-    libm::sqrtf(x)
+    crate::fast_math::sqrt_f32(x)
 }
 
 /// Precomputed trigonometric and half-angle terms for RBJ biquad design.
@@ -100,7 +119,8 @@ struct BiquadTrig {
 }
 
 impl BiquadTrig {
-    #[inline]
+    #[cfg_attr(target_os = "none", inline(never))]
+    #[cfg_attr(not(target_os = "none"), inline)]
     fn compute(sample_rate: f32, frequency: f32, q: f32) -> Self {
         let sr = biquad_from_f32(sample_rate);
         let clean_sr = if sr.is_finite() && sr > 0.0 {
@@ -140,7 +160,8 @@ impl BiquadTrig {
 }
 
 /// Converts a decibel gain into RBJ amplitude `A = 10^(gain_db / 40)`.
-#[inline]
+#[cfg_attr(target_os = "none", inline(never))]
+#[cfg_attr(not(target_os = "none"), inline)]
 fn rbj_amplitude(gain_db: f32) -> BiquadReal {
     let db = biquad_from_f32(gain_db);
     if !db.is_finite() {
