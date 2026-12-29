@@ -735,10 +735,6 @@ jobs:
     name: Windows FFI & Flutter
     runs-on: windows-latest
     timeout-minutes: 120
-    env:
-      TONA_VIDEO_BACKEND: wgpu
-      WGPU_BACKEND: dx12
-      WGPU_DX12_COMPILER: dxc
     defaults:
       run:
         shell: bash
@@ -749,24 +745,6 @@ jobs:
         uses: actions/checkout@v4
         with:
           path: tona
-
-      - name: Add Windows SDK DXC (dxcompiler.dll) to PATH
-        run: |
-          dxc_dir=""
-          while IFS= read -r candidate; do
-            if [ -f "$candidate/dxcompiler.dll" ] && [ -f "$candidate/dxil.dll" ]; then
-              dxc_dir="$candidate"
-              break
-            fi
-          done < <(find "/c/Program Files (x86)/Windows Kits/10/bin" -maxdepth 2 -type d -name x64 2>/dev/null | sort -V -r)
-          if [ -z "$dxc_dir" ]; then
-            echo "ERROR: could not find Windows Kits dxcompiler.dll + dxil.dll"
-            find "/c/Program Files (x86)/Windows Kits/10/bin" -maxdepth 3 -name 'dx*.dll' 2>/dev/null || true
-            exit 1
-          fi
-          win_dxc_dir=$(cygpath -w "$dxc_dir")
-          echo "Using Windows SDK DXC from: $win_dxc_dir"
-          echo "$win_dxc_dir" >> "$GITHUB_PATH"
 
       - name: Install stable Rust toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -848,3 +826,12 @@ jobs:
         working-directory: tona/tona
         run: |
           flutter build windows --release
+          release_dir="build/windows/x64/runner/Release"
+          for dll in tonalang.dll tona_studio_native.dll dxcompiler.dll dxil.dll; do
+            if [ ! -f "$release_dir/$dll" ]; then
+              echo "ERROR: expected bundled $dll in $release_dir"
+              ls -la "$release_dir" || true
+              exit 1
+            fi
+          done
+          ls -lh "$release_dir"/*.dll

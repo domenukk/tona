@@ -1,9 +1,8 @@
 //! 4-stage `gpu-compute` + `wgsl-tmpl` audio-reactive compute shader pipeline.
 
-use std::{
-    path::Path,
-    sync::{Arc, Mutex, OnceLock, Weak},
-};
+mod platform;
+
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use audio_engine::modules::video_out::{
     MAX_VISUAL_STEMS, StemVisualFeatures, VISUAL_SCOPE_SAMPLES, VISUAL_SHADER_PARAMS,
@@ -19,6 +18,10 @@ use gpu_compute::{
 use thiserror::Error;
 use wgsl_tmpl::{KnownFragments, TargetDialect, Template, validate_source};
 
+use self::platform::{
+    ensure_headless_vulkan_icd, ensure_windows_dxc_available, run_on_gpu_compiler_stack,
+    trace_video_stage,
+};
 pub use crate::presets::{
     VideoPreset, VideoRenderConfig, VisualColorTheme, VisualMirrorMode, VisualScopeMode,
     VisualSpectrumMode, VisualTransitionMode,
@@ -37,10 +40,7 @@ pub const DEFAULT_WORKGROUP_SIZE_X: u32 = 16;
 /// Default vertical workgroup size for 2D frame compute passes.
 pub const DEFAULT_WORKGROUP_SIZE_Y: u32 = 16;
 
-const LVP_ICD_PATH_DEBIAN: &str = "/usr/share/vulkan/icd.d/lvp_icd.x86_64-linux-gnu.json";
-const LVP_ICD_PATH_GENERIC: &str = "/usr/share/vulkan/icd.d/lvp_icd.json";
 const ENV_VIDEO_BACKEND: &str = "TONA_VIDEO_BACKEND";
-const ENV_VIDEO_TRACE_STAGES: &str = "TONA_VIDEO_TRACE_STAGES";
 const BACKEND_NAME_WGPU: &str = "wgpu";
 const BACKEND_NAME_VULKAN: &str = "vulkan";
 const USER_SCENE_HOOKS_FRAGMENT_NAME: &str = "user_scene_hooks";
@@ -263,53 +263,6 @@ struct CompiledKernels {
     waterfall: Arc<dyn ComputeKernel>,
     scope: Arc<dyn ComputeKernel>,
     post: Arc<dyn ComputeKernel>,
-}
-
-#[cfg(target_os = "windows")]
-const WINDOWS_GPU_COMPILER_STACK_BYTES: usize = 8 * 1024 * 1024;
-
-/// Executes GPU device initialization or shader compilation on an 8 MiB stack on Windows so
-/// `naga` + DX12/FXC shader compilation never overflows the 1 MiB default main-thread stack of
-/// Windows host processes (including Flutter apps and `flutter_tester.exe` over `dart:ffi`).
-fn run_on_gpu_compiler_stack<T, F>(f: F) -> Result<T, VideoError>
-where
-    T: Send + 'static,
-    F: FnOnce() -> Result<T, VideoError> + Send + 'static,
-{
-    #[cfg(target_os = "windows")]
-    {
-        let handle = std::thread::Builder::new()
-            .name(String::from("tona-video-gpu-init"))
-            .stack_size(WINDOWS_GPU_COMPILER_STACK_BYTES)
-            .spawn(f)
-            .map_err(|err| {
-                VideoError::Device(DeviceError::Backend {
-                    message: format!("failed to spawn GPU shader compiler thread: {err}"),
-                })
-            })?;
-        handle.join().map_err(|panic_payload| {
-            let detail = if let Some(s) = panic_payload.downcast_ref::<&str>() {
-                (*s).to_owned()
-            } else if let Some(s) = panic_payload.downcast_ref::<String>() {
-                s.clone()
-            } else {
-                String::from("unknown panic payload")
-            };
-            VideoError::Device(DeviceError::Backend {
-                message: format!("GPU shader compiler thread panicked: {detail}"),
-            })
-        })?
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        f()
-    }
-}
-
-fn trace_video_stage(msg: &str) {
-    if std::env::var_os(ENV_VIDEO_TRACE_STAGES).is_some() {
-        eprintln!("[tona-video] {msg}");
-    }
 }
 
 static DEFAULT_VULKAN_DEVICE: OnceLock<Arc<dyn ComputeDevice>> = OnceLock::new();
@@ -763,30 +716,15 @@ impl GpuVideoRenderer {
         })
     }
 
-    fn ensure_headless_vulkan_icd() {
-        if std::env::var_os("VK_DRIVER_FILES").is_none()
-            && std::env::var_os("VK_ICD_FILENAMES").is_none()
-        {
-            for candidate in [LVP_ICD_PATH_DEBIAN, LVP_ICD_PATH_GENERIC] {
-                if Path::new(candidate).exists() {
-                    // SAFETY: Setting VK_DRIVER_FILES to a static valid path when unset prior to Vulkan loader init.
-                    unsafe {
-                        std::env::set_var("VK_DRIVER_FILES", candidate);
-                    }
-                    break;
-                }
-            }
-        }
-    }
-
     #[cfg(not(target_arch = "wasm32"))]
     fn init_vulkan_context() -> Result<Context, VideoError> {
-        Self::ensure_headless_vulkan_icd();
+        ensure_headless_vulkan_icd();
         Ok(Context::new()?)
     }
 
     fn init_wgpu_device() -> Result<WgpuDevice, VideoError> {
-        Self::ensure_headless_vulkan_icd();
+        ensure_headless_vulkan_icd();
+        ensure_windows_dxc_available();
         #[cfg(not(target_arch = "wasm32"))]
         {
             Ok(WgpuDevice::new()?)

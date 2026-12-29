@@ -369,6 +369,11 @@ def test_rust_ci_workflow_structure_and_caching() -> None:
     assert "tonalang/server,tonalang/mp3" in win_flutter_runs
     assert "--reporter=expanded" in win_flutter_runs
     assert "ffmpeg" in win_flutter_runs
+    assert "dxcompiler.dll" in win_flutter_runs and "dxil.dll" in win_flutter_runs
+    assert "WGPU_DX12_COMPILER" not in str(jobs["windows-flutter"].get("env", {}))
+    assert "Windows Kits" not in win_flutter_runs, (
+        "Windows DXC discovery must happen in tona-video/CMakeLists, not a CI-only PATH hack"
+    )
 
     flutter_runs = "\n".join(
         s["run"]
