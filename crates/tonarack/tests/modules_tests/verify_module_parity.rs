@@ -23,6 +23,7 @@ const AUDIO_ENGINE_UI_EXEMPTIONS: &[&str] = &[
     "osc_out",       // Network OSC output node, no dedicated UI panel
     "plugin_host_common", // Shared infrastructure for plugin hosts, not a node
     "registry",      // Internal engine registry helper, not a node
+    "retro_capture", // Retrospective MIDI capture ring buffer, not a UI GraphNode
     "sallen_key",    // DSP filter topology node, integrated into filter selection
     "shm",           // Shared-memory transport helper
     "shm_sink",      // Internal shared-memory sink node, no dedicated UI panel

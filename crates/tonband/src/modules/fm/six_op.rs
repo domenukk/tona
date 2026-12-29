@@ -5,9 +5,8 @@
 //! Callers on desktop/host can use [`SixOpVoiceState::render`] directly, while bare-metal MCUs
 //! can pass an SRAM-resident sine lookup table through [`SixOpVoiceState::render_with_sin`].
 
-use crate::fast_math::{exp::fast_exp2, trig::fast_sin_u32};
-
 pub use super::syx::{SIX_OP_COUNT, SixOpOperator, SixOpVoice};
+use crate::fast_math::{exp::fast_exp2, trig::fast_sin_u32};
 
 /// Control-rate sub-block length used for per-operator envelope stepping and gain ramping.
 pub const SIX_OP_SUB_BLOCK: usize = 16;

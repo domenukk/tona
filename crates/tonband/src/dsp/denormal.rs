@@ -27,8 +27,16 @@ const ARM_FPDSCR_ADDR: usize = 0xE000_EF3C;
 /// this sets both `FPSCR.FZ` (active thread context) and `FPDSCR.FZ` (default FPU state
 /// inherited by audio DMA interrupts), so decaying filter and reverb tails never stall on
 /// software subnormal emulation.
+#[cfg(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_abi = "eabihf")
+    )
+))]
 pub fn enable_flush_to_zero() {
-    #[cfg(all(not(miri), target_arch = "x86_64"))]
+    #[cfg(target_arch = "x86_64")]
     {
         let mut mxcsr: u32 = 0;
         // SAFETY: Reading MXCSR via `stmxcsr` into a valid stack `u32` is safe on x86_64 SSE2+.
@@ -41,7 +49,7 @@ pub fn enable_flush_to_zero() {
             core::arch::asm!("ldmxcsr [{}]", in(reg) &raw const new_mxcsr);
         }
     }
-    #[cfg(all(not(miri), target_arch = "aarch64"))]
+    #[cfg(target_arch = "aarch64")]
     {
         let mut fpcr: u64 = 0;
         // SAFETY: Reading FPCR is safe in AArch64 user mode.
@@ -54,7 +62,7 @@ pub fn enable_flush_to_zero() {
             core::arch::asm!("msr fpcr, {}", in(reg) new_fpcr);
         }
     }
-    #[cfg(all(not(miri), target_arch = "arm", target_abi = "eabihf"))]
+    #[cfg(all(target_arch = "arm", target_abi = "eabihf"))]
     {
         let mut fpscr: u32;
         // SAFETY: Reading and updating FPSCR.FZ is safe on hard-float ARM targets.
@@ -73,6 +81,18 @@ pub fn enable_flush_to_zero() {
         }
     }
 }
+
+/// No-op on architectures without user-accessible FTZ/DAZ registers
+/// (e.g., `wasm32`, soft-float ARM) or under Miri.
+#[cfg(not(all(
+    not(miri),
+    any(
+        target_arch = "x86_64",
+        target_arch = "aarch64",
+        all(target_arch = "arm", target_abi = "eabihf")
+    )
+)))]
+pub const fn enable_flush_to_zero() {}
 
 /// RAII guard to enable Flush-to-Zero and Denormals-Are-Zero modes.
 pub struct ScopedFlushDenormal {

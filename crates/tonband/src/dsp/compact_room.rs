@@ -105,35 +105,60 @@ pub struct CompactPingPongDelay<const N: usize = DEFAULT_COMPACT_DELAY_LEN> {
     lp: [f32; 2],
 }
 
+const DEFAULT_INITIAL_DELAY_SAMPLES: f32 = 24_000.0;
+
 impl<const N: usize> Default for CompactPingPongDelay<N> {
     fn default() -> Self {
-        Self::new(24_000.0)
+        Self::new(DEFAULT_INITIAL_DELAY_SAMPLES)
     }
 }
 
 impl<const N: usize> CompactPingPongDelay<N> {
-    /// Creates a new delay state initialized at `initial_delay_samples`.
+    #[inline]
+    const fn max_delay_samples() -> f32 {
+        let max_len = N.saturating_sub(4);
+        (if max_len > 1 { max_len } else { 1 }) as f32
+    }
+
+    #[inline]
+    const fn clamp_delay(delay_samples: f32) -> f32 {
+        let max = Self::max_delay_samples();
+        if delay_samples >= 1.0 {
+            if delay_samples <= max {
+                delay_samples
+            } else {
+                max
+            }
+        } else {
+            1.0
+        }
+    }
+
+    /// Creates a new delay state initialized at `initial_delay_samples`
+    /// (clamped to `[1.0, (N.saturating_sub(4)).max(1)]`).
     #[inline]
     #[must_use]
     pub const fn new(initial_delay_samples: f32) -> Self {
         Self {
             write_idx: 0,
-            cur_delay: initial_delay_samples,
+            cur_delay: Self::clamp_delay(initial_delay_samples),
             lp: [0.0; 2],
         }
     }
 
-    /// Resets filter state and snaps delay length to `target_delay_samples`.
+    /// Resets filter state and snaps delay length to `target_delay_samples`
+    /// (clamped to `[1.0, (N.saturating_sub(4)).max(1)]`).
     #[inline]
     pub const fn reset(&mut self, target_delay_samples: f32) {
         self.lp = [0.0; 2];
-        self.cur_delay = target_delay_samples;
+        self.cur_delay = Self::clamp_delay(target_delay_samples);
     }
 
-    /// Sets the current smoothed delay position immediately (no glide).
+    /// Sets the current smoothed delay position immediately (no glide),
+    /// clamped to `[1.0, (N.saturating_sub(4)).max(1)]`.
     #[inline]
     pub const fn snap_delay(&mut self, delay_samples: f32) {
-        self.cur_delay = delay_samples;
+        self.cur_delay = Self::clamp_delay(delay_samples);
     }
 
     #[inline(always)]
@@ -174,15 +199,17 @@ impl<const N: usize> CompactPingPongDelay<N> {
         params: CompactPingPongParams,
     ) {
         let n = l.len().min(r.len());
-        let max_delay = (N.saturating_sub(4)).max(1) as f32;
-        let target = params.delay_samples.clamp(1.0, max_delay);
+        if N == 0 || n == 0 {
+            return;
+        }
+        let target = Self::clamp_delay(params.delay_samples);
         let fb = params.feedback;
         let one_m_dmp = 1.0 - params.damping;
         let pp = params.ping_pong;
         let one_m_pp = 1.0 - pp;
         let glide = params.glide_coeff;
 
-        let mut cur = self.cur_delay;
+        let mut cur = Self::clamp_delay(self.cur_delay);
         let mut w = self.write_idx;
         let [mut lp0, mut lp1] = self.lp;
 
@@ -258,15 +285,17 @@ impl<const N: usize> CompactPingPongDelay<N> {
         params: CompactPingPongParams,
     ) {
         let n = l.len().min(r.len());
-        let max_delay = (N.saturating_sub(4)).max(1) as f32;
-        let target = params.delay_samples.clamp(1.0, max_delay);
+        if N == 0 || n == 0 {
+            return;
+        }
+        let target = Self::clamp_delay(params.delay_samples);
         let fb = params.feedback;
         let one_m_dmp = 1.0 - params.damping;
         let pp = params.ping_pong;
         let one_m_pp = 1.0 - pp;
         let glide = params.glide_coeff;
 
-        let mut cur = self.cur_delay;
+        let mut cur = Self::clamp_delay(self.cur_delay);
         let mut w = self.write_idx;
         let [mut lp0, mut lp1] = self.lp;
         for (x, y) in l[..n].iter_mut().zip(r[..n].iter_mut()) {
@@ -633,8 +662,11 @@ impl CompactPlateReverb {
         params: CompactPlateParams,
         sin2pi: F,
     ) {
-        let n = l.len().min(r.len());
         let CompactPlateMix { src_mono, dry, wet } = mix;
+        let mut n = l.len().min(r.len());
+        if let Some(sm) = src_mono {
+            n = n.min(sm.len());
+        }
         let dec = params.decay;
         let damp = 1.0 - params.damping;
         let pre_d = params.pre_delay_samples.min(COMPACT_PLATE_MAX_PREDELAY);
@@ -871,5 +903,77 @@ mod tests {
             diff_energy > 0.005,
             "expected decorrelated stereo plate output"
         );
+    }
+
+    #[test]
+    fn test_compact_ping_pong_delay_clamps_small_ring_and_invalid_delays() {
+        let mut lines = CompactDelayLines::<4096>::new_zeroed_box();
+        let mut dly = CompactPingPongDelay::<4096>::default();
+        let params = CompactPingPongParams {
+            delay_samples: 512.0,
+            feedback: 0.45,
+            damping: 0.2,
+            ping_pong: 1.0,
+            glide_coeff: 0.0005,
+        };
+        let mut l = [0.0f32; 128];
+        let mut r = [0.0f32; 128];
+        l[0] = 0.05;
+        for blk in 0..80 {
+            if blk > 0 {
+                l.fill(0.0);
+                r.fill(0.0);
+            }
+            dly.process_send_in_place(&mut lines, &mut l, &mut r, params);
+            for (&sl, &sr) in l.iter().zip(&r) {
+                assert!(
+                    sl.is_finite() && sr.is_finite() && sl.abs() <= 0.1 && sr.abs() <= 0.1,
+                    "small-ring default delay exploded: L={sl}, R={sr}"
+                );
+            }
+        }
+
+        // Also verify reset/snap_delay/new clamp huge, negative, and NaN delays.
+        dly.reset(99_999.0);
+        assert!((dly.cur_delay - 4092.0).abs() <= f32::EPSILON);
+        dly.snap_delay(-12.0);
+        assert!((dly.cur_delay - 1.0).abs() <= f32::EPSILON);
+        dly.snap_delay(f32::NAN);
+        assert!((dly.cur_delay - 1.0).abs() <= f32::EPSILON);
+        let nan_dly = CompactPingPongDelay::<4096>::new(f32::NAN);
+        assert!((nan_dly.cur_delay - 1.0).abs() <= f32::EPSILON);
+    }
+
+    #[test]
+    fn test_compact_plate_reverb_bounds_short_mono_send_without_panicking() {
+        let mut room = CompactRoomBuffers::<1024>::new_zeroed_box();
+        for quality in [CompactPlateQuality::Hq, CompactPlateQuality::Classic] {
+            let mut plate = CompactPlateReverb::new();
+            room.clear();
+            let params = CompactPlateParams {
+                decay: 0.7,
+                damping: 0.3,
+                pre_delay_samples: 64,
+                inv_sample_rate: 1.0 / 48_000.0,
+                quality,
+            };
+            let mut short_mono = [0.0f32; 32];
+            short_mono[0] = 0.5;
+            let mut l = [0.0f32; 64];
+            let mut r = [0.0f32; 64];
+            plate.mix_block(
+                &mut room.plate,
+                &mut l,
+                &mut r,
+                CompactPlateMix::from_mono(&short_mono, 1.0, 0.5),
+                params,
+            );
+            for (&sl, &sr) in l.iter().zip(&r) {
+                assert!(sl.is_finite() && sr.is_finite());
+            }
+            // Tail past short_mono.len() must stay untouched.
+            assert!(l[32..].iter().all(|&s| s == 0.0));
+            assert!(r[32..].iter().all(|&s| s == 0.0));
+        }
     }
 }

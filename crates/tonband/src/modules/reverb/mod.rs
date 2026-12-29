@@ -49,14 +49,13 @@ pub use state::{
     ReverbParam, ReverbState,
 };
 
-pub use crate::dsp::compact_room::{
-    COMPACT_PLATE_MAX_PREDELAY, CompactPlateMix, CompactPlateParams, CompactPlateQuality,
-    CompactPlateReverb, CompactPlateTank, CompactRoomBuffers,
-};
-
 use self::early::{
     GATED_BASE_ER_BLEND, GATED_CLOSED_TANK_FEEDBACK, GATED_CLUSTER_GAIN, GATED_EXTRA_ER_BLEND,
     GATED_OPEN_TANK_FEEDBACK,
+};
+pub use crate::dsp::compact_room::{
+    COMPACT_PLATE_MAX_PREDELAY, CompactPlateMix, CompactPlateParams, CompactPlateQuality,
+    CompactPlateReverb, CompactPlateTank, CompactRoomBuffers,
 };
 use crate::{
     fast_math::FastMathExt,
