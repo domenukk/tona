@@ -47,6 +47,120 @@ const fn flush_denormal(x: f32) -> f32 {
     }
 }
 
+/// Lightweight zero-overhead Cytomic / Zavalishin TPT state-variable filter coefficients.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TptSvfCoeffs {
+    pub a1: f32,
+    pub a2: f32,
+    pub a3: f32,
+    pub k: f32,
+}
+
+impl TptSvfCoeffs {
+    /// Zero-initialized coefficients (const-constructible placeholder before setup).
+    pub const ZERO: Self = Self {
+        a1: 0.0,
+        a2: 0.0,
+        a3: 0.0,
+        k: 0.0,
+    };
+
+    /// Computes TPT SVF coefficients directly from pre-warped integrator gain `g = tan(pi * f / fs)`
+    /// and damping `k = 1 / Q`.
+    #[inline(always)]
+    #[must_use]
+    pub fn from_g_k(g: f32, k: f32) -> Self {
+        let a1 = 1.0 / (1.0 + g * (g + k));
+        let a2 = g * a1;
+        Self {
+            a1,
+            a2,
+            a3: g * a2,
+            k,
+        }
+    }
+
+    /// Computes TPT SVF coefficients from cutoff frequency (Hz), reciprocal sample rate (`1 / fs`),
+    /// and quality factor `q`.
+    #[inline]
+    #[must_use]
+    pub fn from_cutoff_q(cutoff_hz: f32, inv_sample_rate: f32, q: f32) -> Self {
+        let g = crate::fast_math::trig::fast_tan_for_filter(cutoff_hz, inv_sample_rate);
+        let k = 1.0 / q.max(MIN_EXPLICIT_SVF_Q);
+        Self::from_g_k(g, k)
+    }
+}
+
+/// Simultaneous low-pass, band-pass, and high-pass outputs from one [`TptSvfState`] tick.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TptSvfOutputs {
+    pub lp: f32,
+    pub bp: f32,
+    pub hp: f32,
+}
+
+/// Minimal 2-integrator TPT state-variable filter state (8 bytes, `Copy`, zero overhead).
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct TptSvfState {
+    pub ic1: f32,
+    pub ic2: f32,
+}
+
+impl TptSvfState {
+    /// Zero-initialized integrator state.
+    pub const ZERO: Self = Self { ic1: 0.0, ic2: 0.0 };
+
+    /// Resets both integrator registers to zero.
+    #[inline(always)]
+    pub const fn reset(&mut self) {
+        self.ic1 = 0.0;
+        self.ic2 = 0.0;
+    }
+
+    /// Advances the filter by one sample and returns simultaneous `(lp, bp, hp)` outputs.
+    #[inline(always)]
+    pub fn tick(&mut self, v0: f32, c: TptSvfCoeffs) -> TptSvfOutputs {
+        let v3 = v0 - self.ic2;
+        let v1 = c.a1 * self.ic1 + c.a2 * v3;
+        let v2 = self.ic2 + c.a2 * self.ic1 + c.a3 * v3;
+        self.ic1 = 2.0 * v1 - self.ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        TptSvfOutputs {
+            lp: v2,
+            bp: v1,
+            hp: v0 - c.k * v1 - v2,
+        }
+    }
+
+    /// Advances the filter by one sample and returns only the low-pass output.
+    #[inline(always)]
+    pub fn tick_lp(&mut self, v0: f32, c: TptSvfCoeffs) -> f32 {
+        let v3 = v0 - self.ic2;
+        let v1 = c.a1 * self.ic1 + c.a2 * v3;
+        let v2 = self.ic2 + c.a2 * self.ic1 + c.a3 * v3;
+        self.ic1 = 2.0 * v1 - self.ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        v2
+    }
+
+    /// Advances the filter by one sample and returns only the high-pass output.
+    #[inline(always)]
+    pub fn tick_hp(&mut self, v0: f32, c: TptSvfCoeffs) -> f32 {
+        self.tick(v0, c).hp
+    }
+
+    /// Advances the filter by one sample and returns only the band-pass output.
+    #[inline(always)]
+    pub fn tick_bp(&mut self, v0: f32, c: TptSvfCoeffs) -> f32 {
+        let v3 = v0 - self.ic2;
+        let v1 = c.a1 * self.ic1 + c.a2 * v3;
+        let v2 = self.ic2 + c.a2 * self.ic1 + c.a3 * v3;
+        self.ic1 = 2.0 * v1 - self.ic1;
+        self.ic2 = 2.0 * v2 - self.ic2;
+        v1
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 pub enum FilterType {
     #[default]
@@ -596,6 +710,24 @@ mod tests {
             peak > 3.5,
             "High-Q (Q=10) resonant peak at fc with 0.5 input should approach ~5.0 without clipping at 2.0, got {peak}"
         );
+    }
+
+    #[test]
+    fn test_tpt_svf_lp_hp_bp_conservation() {
+        let coeffs = TptSvfCoeffs::from_cutoff_q(1_000.0, 1.0 / 48_000.0, BUTTERWORTH_Q);
+        let mut st = TptSvfState::ZERO;
+        let mut dc_lp = 0.0_f32;
+        let mut dc_hp = 0.0_f32;
+        for _ in 0..2048 {
+            let out = st.tick(1.0, coeffs);
+            // Exact TPT identity: lp + k * bp + hp == v0
+            let sum = out.lp + coeffs.k * out.bp + out.hp;
+            assert!((sum - 1.0).abs() < 1e-5, "TPT sum {sum} != 1.0");
+            dc_lp = out.lp;
+            dc_hp = out.hp;
+        }
+        assert!((dc_lp - 1.0).abs() < 1e-4, "DC LP {dc_lp}");
+        assert!(dc_hp.abs() < 1e-4, "DC HP {dc_hp}");
     }
 }
 

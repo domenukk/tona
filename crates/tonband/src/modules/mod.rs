@@ -322,6 +322,11 @@ pub use reverb::{FdnReverb, ReverbNode, ReverbState};
 /// Step sequencer with pattern editing, MIDI output, and MPE.
 pub mod sequencer;
 pub use sequencer::SequencerNode;
+pub mod retro_capture;
+pub use retro_capture::{
+    RetroCapture, RetroClockMode, RetroCloseParams, RetroNoteEvent, RetroNoteOn, RetroPhraseConfig,
+    RetroPhraseResult,
+};
 
 pub use crate::data_model::SequencerState;
 /// `shimmer` module.

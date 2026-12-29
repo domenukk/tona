@@ -1,3 +1,5 @@
+pub mod pattern;
+
 use alloc::vec::Vec;
 
 use audio_engine_macros::audio_node;

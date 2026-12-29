@@ -36,6 +36,7 @@ pub mod vocal_synth;
 pub mod bitcrush;
 /// Chorus effect (multi-voice detuned delay).
 pub mod chorus;
+pub mod compact_room;
 /// Multi-band frequency crossover splitter.
 pub mod crossover;
 /// Delay line primitives.
@@ -79,6 +80,7 @@ pub mod mtdm;
 pub mod noise;
 /// Core oscillator implementations (saw, square, sine, etc.).
 pub mod oscillator;
+pub mod perf_fx;
 /// Instrument-role classification and kick-referenced default mix gains.
 pub mod roles;
 /// Global DSP settings (sample rate, block size).

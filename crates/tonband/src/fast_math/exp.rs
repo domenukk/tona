@@ -270,7 +270,8 @@ const TANH_LUT: [f32; 256 + 1] = [
 /// Accurate to within ~0.2% for typical audio ranges (x in `[-20, 20]`).
 /// Uses range reduction to `[0, 1)` and a 4th-order polynomial for `2^f`.
 /// Uses cast-based floor instead of `libm::floorf`.
-#[inline(always)]
+#[cfg_attr(target_os = "none", inline(never))]
+#[cfg_attr(not(target_os = "none"), inline(always))]
 #[must_use]
 pub fn fast_exp(x: f32) -> f32 {
     // For small inputs (|x| < 0.125), Taylor series avoids range reduction boundary error at f->1.
@@ -305,7 +306,8 @@ const FAST_EXP2_C5: f32 = 0.001_333_36;
 /// Uses branchless round-to-nearest range reduction onto `f in [-0.5, 0.5]` and a
 /// 5th-order polynomial, achieving `< 2e-6` relative error across `[-126, 127]`
 /// (sub-0.003-cent pitch accuracy) with NaN/overflow clamping.
-#[inline(always)]
+#[cfg_attr(target_os = "none", inline(never))]
+#[cfg_attr(not(target_os = "none"), inline(always))]
 #[must_use]
 pub fn fast_exp2(t: f32) -> f32 {
     // IEEE-754 `max`/`min` propagate finite bounds over `NaN` (unlike `f32::clamp`, which preserves `NaN`),

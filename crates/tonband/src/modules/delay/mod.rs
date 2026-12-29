@@ -6,6 +6,11 @@ mod modes;
 #[cfg(test)]
 mod tests;
 
+pub use crate::dsp::compact_room::{
+    CompactDelayLines, CompactPingPongDelay, CompactPingPongParams, CompactStereoSample,
+    DEFAULT_COMPACT_DELAY_LEN,
+};
+
 use modes::ModeParams;
 
 use super::grain_delay::DualGrainReader;

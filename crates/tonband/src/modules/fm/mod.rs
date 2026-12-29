@@ -4,6 +4,7 @@ mod params_and_midi;
 pub mod presets;
 #[cfg(feature = "simd")]
 mod simd_voices;
+pub mod six_op;
 mod stereo;
 pub mod syx;
 

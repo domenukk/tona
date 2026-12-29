@@ -32,8 +32,32 @@ pub use crate::{
     AudioBuffer, AudioBufferPool, AudioCommand, DataBatch, DataType, DataValue, EmbeddedGraphError,
     EmbeddedModularGraph, EmbeddedModuleDescriptor, EmbeddedModuleSummary, GraphNode, MidiEvent,
     NodeDefinition, NodeId, ParamEnum, PortDefinition, ProcessContext, TimedMidiEvent, audio_node,
+    dsp::{
+        compact_room::{
+            CompactDelayLines, CompactPingPongDelay, CompactPingPongParams, CompactPlateMix,
+            CompactPlateParams, CompactPlateQuality, CompactPlateReverb, CompactPlateTank,
+            CompactRoomBuffers,
+        },
+        filter::{TptSvfCoeffs, TptSvfOutputs, TptSvfState},
+        perf_fx::{MasterPerfFx, PerfFxInput, PerfGateMode, PerfRiserInput, PerfXyFilter},
+    },
     embedded_graph::{EmbeddedParameterDescriptor, EmbeddedPortDescriptor},
     engine::fixed_chain::{CpuCyclePeak, FixedChain, FixedChainConfig, SlotMailbox},
     graph::{ParameterDefinition, PortType},
-    modules::ModuleRegistry,
+    modules::{
+        ModuleRegistry,
+        arpeggiator::pattern::{
+            ChordPool, GroovePattern, PatternArpChord, PatternArpOrder, PatternArpQuery, StepArp,
+            StepArpMode, StepArpOutput, StepArpTickConfig, StepPattern, StepSymbol,
+            resolve_pattern_arp_chord,
+        },
+        fm::six_op::{
+            SIX_OP_ALGORITHMS, SixOpAlgorithm, SixOpFeedback, SixOpLevelCurve, SixOpOpParams,
+            SixOpRenderInput, SixOpVoiceParams, SixOpVoiceState,
+        },
+        retro_capture::{
+            RetroCapture, RetroClockMode, RetroCloseParams, RetroNoteEvent, RetroNoteOn,
+            RetroPhraseConfig, RetroPhraseResult,
+        },
+    },
 };
