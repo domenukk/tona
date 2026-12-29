@@ -55,7 +55,7 @@ pub struct AuNode {
     pub param_name_to_id: hashbrown::HashMap<String, u32>,
     pub fallback: phc::HeadlessPluginFallback,
     last_node_id: NodeId,
-    rt_scratch: OopAudioScratch,
+    rt_scratch: Box<OopAudioScratch>,
 }
 
 impl Default for AuNode {
@@ -89,7 +89,7 @@ impl AuNode {
             param_name_to_id,
             fallback: phc::HeadlessPluginFallback::default(),
             last_node_id: NodeId::default(),
-            rt_scratch: OopAudioScratch::new_headless(),
+            rt_scratch: Box::new(OopAudioScratch::new_headless()),
         }
     }
 
@@ -117,11 +117,11 @@ impl AuNode {
         let current_param_values = preseeded_param_value_map(&param_descriptors);
         let cached_latency = host.latency_samples();
         let cached_tail = host.tail_samples();
-        let rt_scratch = OopAudioScratch::new_for_host(
+        let rt_scratch = Box::new(OopAudioScratch::new_for_host(
             DEFAULT_MAIN_CHANNELS,
             DEFAULT_MAIN_CHANNELS,
             DEFAULT_INIT_MAX_BLOCK_SIZE,
-        );
+        ));
 
         Self {
             plugin_spec: plugin_spec.into(),
@@ -406,6 +406,18 @@ impl AuNode {
             outputs.set_audio_out(out_buf, pool);
             return;
         };
+
+        if host.is_bypassed() || host.is_crashed() || host.is_hung() {
+            self.cached_latency = 0;
+            self.cached_tail = 0;
+            self.rpc_tx = None;
+            self.rpc_rx = None;
+            let out_buf = inputs
+                .audio_in
+                .unwrap_or_else(|| pool.get_audio_buffer_zeroed(frames, context.channels.max(1)));
+            outputs.set_audio_out(out_buf, pool);
+            return;
+        }
 
         let channels = inputs
             .audio_in

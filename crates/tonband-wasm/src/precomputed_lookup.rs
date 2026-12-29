@@ -1,7 +1,10 @@
 //! Precomputed zero-allocation runtime lookup tables (`PrecomputedRuntimeLookup`)
 //! for [`crate::WasmAudioRuntime`] (`ML.79`).
 
-use audio_engine::graph::{NodeId, ParamUnit};
+use audio_engine::{
+    graph::{NodeId, ParamUnit},
+    hashbrown::HashMap,
+};
 use tonalang::{
     audio_engine_bridge::resolve_canonical_module,
     evaluator::routing_graph::{find_root_generator_ref, is_generator_module},
@@ -261,7 +264,11 @@ fn matches_drum_gm_name(name: &str, gm_note: u8) -> bool {
     }
 }
 
-fn find_inline_chain_tail<'a>(graph: &'a CompiledGraph, start_name: &'a str) -> &'a str {
+fn find_inline_chain_tail<'a>(
+    graph: &'a CompiledGraph,
+    start_name: &'a str,
+    incoming_audio_counts: &HashMap<&str, usize>,
+) -> &'a str {
     let mut current = start_name;
     for _ in 0..graph.nodes.len().max(1) {
         let next_edge = graph.connections.iter().find(|c| {
@@ -277,16 +284,9 @@ fn find_inline_chain_tail<'a>(graph: &'a CompiledGraph, start_name: &'a str) -> 
                 && !c.target_id.contains(PREFADER_SEND_INFIX)
                 && graph.nodes.get(&c.target_id).is_some_and(|n| {
                     !n.params.contains_key(BUS_MEMBERS_PARAM)
-                        && graph
-                            .connections
-                            .iter()
-                            .filter(|e| {
-                                e.target_id == c.target_id
-                                    && !e.is_modulation
-                                    && e.target_param.is_none()
-                            })
-                            .count()
-                            <= 1
+                        && incoming_audio_counts
+                            .get(c.target_id.as_str())
+                            .is_none_or(|&cnt| cnt <= 1)
                 })
         });
         if let Some(edge) = next_edge {
@@ -413,14 +413,15 @@ fn build_punch_in_baselines(
 ) -> Vec<(NodeId, &'static str, f32)> {
     let mut baselines: Vec<(NodeId, &'static str, f32)> = Vec::with_capacity(nodes.len() * 10);
     for slot in nodes {
+        let node_start = baselines.len();
         let cfg = graph.nodes.get(&slot.name);
         if let Some(c) = cfg {
             for (p_name, p_val) in &c.params {
                 if let Some(v) = p_val.as_f64()
                     && let Some(static_p) = static_param_cow(p_name)
-                    && !baselines
+                    && !baselines[node_start..]
                         .iter()
-                        .any(|&(nid, sp, _)| nid == slot.node_id && sp == static_p)
+                        .any(|&(_, sp, _)| sp == static_p)
                 {
                     baselines.push((slot.node_id, static_p, v as f32));
                 }
@@ -437,9 +438,9 @@ fn build_punch_in_baselines(
             (PARAM_DRIVE, PUNCH_DEFAULT_DRIVE),
             (PARAM_RELEASE, PUNCH_DEFAULT_RELEASE_SECS),
         ] {
-            if !baselines
+            if !baselines[node_start..]
                 .iter()
-                .any(|&(nid, sp, _)| nid == slot.node_id && sp == fallback_param)
+                .any(|&(_, sp, _)| sp == fallback_param)
             {
                 let initial = cfg
                     .and_then(|c| read_cfg_f32(c, fallback_param))
@@ -624,6 +625,15 @@ impl WasmAudioRuntime {
         let mut send_bus_pairs: Vec<(usize, String)> = Vec::new();
         let mut folder_bus_members: Vec<(usize, Vec<String>)> = Vec::new();
         let mut is_folder_bus_slot: Vec<bool> = Vec::new();
+        let mut incoming_audio_counts: HashMap<&str, usize> =
+            HashMap::with_capacity(graph.nodes.len());
+        for conn in &graph.connections {
+            if !conn.is_modulation && conn.target_param.is_none() {
+                *incoming_audio_counts
+                    .entry(conn.target_id.as_str())
+                    .or_insert(0) += 1;
+            }
+        }
 
         for name in ordered_names {
             if name == NODE_MASTER
@@ -644,7 +654,7 @@ impl WasmAudioRuntime {
             let cfg = graph.nodes.get(name);
             let canon = cfg.map_or_else(String::new, |c| resolve_canonical_module(&c.module_type));
             let is_gen = !canon.is_empty() && is_generator_module(&canon);
-            let tail_name = find_inline_chain_tail(graph, name);
+            let tail_name = find_inline_chain_tail(graph, name, &incoming_audio_counts);
             let fader_key = format!("{name}{FADER_SUFFIX}");
             let strip_key = format!("{name}{STRIP_SUFFIX}");
             let tail_fader_key = format!("{tail_name}{FADER_SUFFIX}");
@@ -853,6 +863,9 @@ impl WasmAudioRuntime {
         graph: &CompiledGraph,
         source: &str,
     ) -> Vec<PrecomputedMacroSlot> {
+        if self.runtime.macro_bindings.is_empty() {
+            return Vec::new();
+        }
         let registry = tonalang::module_registry();
         let mut ordered_macro_names: Vec<&String> = self.runtime.macro_bindings.keys().collect();
         ordered_macro_names.sort_unstable();

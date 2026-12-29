@@ -79,10 +79,15 @@ function parseBpmFromSource(source: string): number {
   return m ? Number(m[1]) : 128;
 }
 
+function parseLoopLenFromSource(source: string): number {
+  const m = /(?:^|\n)\s*\/\/\s*test_loop_len\s*:\s*([0-9]+(?:\.[0-9]+)?)/i.exec(source);
+  return m ? Number(m[1]) : 16;
+}
+
 function buildPrecompiledGraphJson(source: string, tag = 'compiled'): string {
   const env: PrecompiledGraphEnvelope = {
     schema_version: PRECOMPILED_SCHEMA_VERSION,
-    graph: { bpm: parseBpmFromSource(source), loop_length_beats: 16, loop_enabled: true, event_count: 8, tag },
+    graph: { bpm: parseBpmFromSource(source), loop_length_beats: parseLoopLenFromSource(source), loop_enabled: true, event_count: 8, tag },
     diagnostics: [],
   };
   return JSON.stringify(env);
@@ -91,6 +96,7 @@ function buildPrecompiledGraphJson(source: string, tag = 'compiled'): string {
 interface RuntimeCallRecord {
   readonly loadScriptCalls: { readonly source: string; readonly quantizeBars: number | null }[];
   readonly loadCompiledCalls: { readonly graphJson: string; readonly source: string; readonly quantizeBars: number | null }[];
+  readonly setLoopCalls: { readonly start: number; readonly len: number }[];
   activeBpm: number;
   activeAmplitude: number;
   activeTag: string;
@@ -101,6 +107,7 @@ interface TonbandBridgeApi {
   loadScript(source: unknown): void;
   loadCompiledGraph(source: unknown, compiledGraphJson: unknown, quantized?: unknown): void;
   postWorkletCommand(msg: Record<string, unknown>, activate?: boolean): void;
+  setLoop(startBeat: unknown, lengthBeats: unknown, enabled?: unknown): void;
   setPlaying(playing: unknown, bpm: unknown): void;
   getLoopState(): string;
   getAudioHealthStats(): { readonly scriptReloadCount: number; readonly blocksProcessed: number; readonly nonSilentBlocks: number };
@@ -123,18 +130,18 @@ async function bootOffWorkletCompileStack(opts: BootOptions = {}) {
   const bridgeEvents: Record<string, unknown>[] = [];
   const workerCompileCalls: { readonly source: string; readonly projectId: string }[] = [];
   const workerCache = new Map<string, string>();
-  const runtimeCalls: RuntimeCallRecord = { loadScriptCalls: [], loadCompiledCalls: [], activeBpm: 128, activeAmplitude: 0, activeTag: 'none' };
+  const runtimeCalls: RuntimeCallRecord = { loadScriptCalls: [], loadCompiledCalls: [], setLoopCalls: [], activeBpm: 128, activeAmplitude: 0, activeTag: 'none' };
 
   interface ProcHandle { port: PortEndpoint; _handleMessage(msg: unknown): void; process(i: Float32Array[][], o: Float32Array[][]): boolean; }
   let activeProcessor: ProcHandle | null = null;
   let registeredCtor: (new () => ProcHandle) | null = null;
   let phase = 0;
 
-  const installGraph = (bpm: number, tag: string): string => {
+  const installGraph = (bpm: number, tag: string, loopLen = 16): string => {
     runtimeCalls.activeBpm = bpm;
     runtimeCalls.activeAmplitude = 0.35;
     runtimeCalls.activeTag = tag;
-    return JSON.stringify({ ok: true, bpm, loop_start_beat: 0, loop_length_beats: 16, loop_enabled: true, node_count: 4, event_count: 8, diagnostics: [] });
+    return JSON.stringify({ ok: true, bpm, loop_start_beat: 0, loop_length_beats: loopLen, loop_enabled: true, node_count: 4, event_count: 8, diagnostics: [] });
   };
 
   const runtimeFactory = {
@@ -152,15 +159,17 @@ async function bootOffWorkletCompileStack(opts: BootOptions = {}) {
         load_script(source: string): string {
           runtimeCalls.loadScriptCalls.push({ source, quantizeBars: null });
           if (source.includes('SYNTAX_ERR')) throw new Error('Tona compilation failed: error: unexpected token');
-          return installGraph(parseBpmFromSource(source), `sync:${source.trim()}`);
+          return installGraph(parseBpmFromSource(source), `sync:${source.trim()}`, parseLoopLenFromSource(source));
         },
         load_script_quantized(source: string, quantizeBars: number): string {
           runtimeCalls.loadScriptCalls.push({ source, quantizeBars });
           if (source.includes('SYNTAX_ERR')) throw new Error('Tona compilation failed: error: unexpected token');
-          return installGraph(parseBpmFromSource(source), `sync_q:${source.trim()}`);
+          return installGraph(parseBpmFromSource(source), `sync_q:${source.trim()}`, parseLoopLenFromSource(source));
         },
         set_playing: (p: boolean) => { playing = p; },
         set_bpm: (b: number) => { runtimeCalls.activeBpm = b; },
+        set_loop: (start: number, len: number) => { runtimeCalls.setLoopCalls.push({ start, len }); },
+        set_loop_enabled: () => undefined,
         bpm: () => runtimeCalls.activeBpm,
         current_beat: () => beat,
         pending_bar_swap_beat: () => -1.0,
@@ -183,12 +192,12 @@ async function bootOffWorkletCompileStack(opts: BootOptions = {}) {
         rt.load_compiled_graph = (graphJson: string, source: string): string => {
           runtimeCalls.loadCompiledCalls.push({ graphJson, source, quantizeBars: null });
           const parsed = checkCompiled(graphJson);
-          return installGraph(parsed.graph.bpm, parsed.graph.tag);
+          return installGraph(parsed.graph.bpm, parsed.graph.tag, parsed.graph.loop_length_beats);
         };
         rt.load_compiled_graph_quantized = (graphJson: string, source: string, quantizeBars: number): string => {
           runtimeCalls.loadCompiledCalls.push({ graphJson, source, quantizeBars });
           const parsed = checkCompiled(graphJson);
-          return installGraph(parsed.graph.bpm, parsed.graph.tag);
+          return installGraph(parsed.graph.bpm, parsed.graph.tag, parsed.graph.loop_length_beats);
         };
       }
       return rt;
@@ -464,5 +473,79 @@ pad = PolySynth()
     const tonbandJs = readWebBundle('tonband.js');
     const lineCount = tonbandJs.endsWith('\n') ? tonbandJs.split('\n').length - 1 : tonbandJs.split('\n').length;
     expect(lineCount).toBeLessThan(MAX_TONBAND_JS_LINES);
+  });
+
+  it('deduplicates identical in-flight load_script requests arriving from both main port and worker port', async () => {
+    const h = await bootOffWorkletCompileStack({ projectId: 'collab_dedup' });
+    h.channel.setHold2to1(true);
+    const remoteSong = `bpm: 134
+kick = Drum(#kick)
+kick [X _ X _]
+`;
+    // Simulate remote collab edit arriving over both bridge.loadScript and studioWorkerPort.
+    h.bridge.loadScript(remoteSong);
+    h.channel.deliverTo1({ type: 'load_script', source: remoteSong, rev: 7 });
+
+    const compileReqs = h.channel.sent1to2.filter((m) => m.type === 'compile_worklet_script');
+    expect(compileReqs).toHaveLength(1);
+    expect(h.workerCompileCalls).toHaveLength(1);
+
+    const replies = h.channel.takeHeld2to1();
+    expect(replies).toHaveLength(1);
+    h.channel.deliverTo1(replies[0] ?? {});
+    expect(h.runtimeCalls.loadCompiledCalls).toHaveLength(1);
+    expect(h.runtimeCalls.activeBpm).toBe(134);
+    expect(h.bridge.getAudioHealthStats().scriptReloadCount).toBe(1);
+
+    // Distinct quantize override on the same in-flight source must NOT be deduplicated.
+    const nextSong = `bpm: 142
+kick = Drum(#kick)
+`;
+    h.bridge.postWorkletCommand({ type: 'load_script', source: nextSong });
+    h.bridge.postWorkletCommand({ type: 'load_script', source: nextSong, quantized: false });
+    expect(h.channel.sent1to2.filter((m) => m.type === 'compile_worklet_script')).toHaveLength(3);
+    const nextReplies = h.channel.takeHeld2to1();
+    expect(nextReplies).toHaveLength(2);
+    h.channel.deliverTo1(nextReplies[1] ?? {});
+    expect(h.runtimeCalls.loadCompiledCalls).toHaveLength(2);
+    expect(h.runtimeCalls.loadCompiledCalls[1]?.quantizeBars).toBe(0);
+  });
+
+  it('expands full-song loop seamlessly on live hot-reload while preserving custom user sub-loops', async () => {
+    const h = await bootOffWorkletCompileStack({ projectId: 'live_loop_grow' });
+    // Boot race: worker transport sync arrives with default [0..16] before first 32-beat song loads.
+    h.channel.deliverTo1({ type: 'transport', is_playing: true, loop_start: 0, loop_end: 16, loop_enabled: true });
+
+    const v1 = `bpm: 128
+// test_loop_len: 32
+kick = Drum(#kick)
+`;
+    h.bridge.loadScript(v1);
+    expect(JSON.parse(h.bridge.getLoopState()) as { loopStart: number; loopLen: number; loopEnabled: boolean })
+      .toMatchObject({ loopStart: 0, loopLen: 32, loopEnabled: true });
+
+    // Worker mirrors v1's [0..32] full-song loop via transport sync.
+    h.channel.deliverTo1({ type: 'transport', is_playing: true, loop_start: 0, loop_end: 32, loop_enabled: true });
+
+    // Live edit appends a new section while playing -> song grows to 64 beats; loop MUST grow to 64.
+    const v2 = `bpm: 128
+// test_loop_len: 64
+kick = Drum(#kick)
+`;
+    h.bridge.loadScript(v2);
+    expect(JSON.parse(h.bridge.getLoopState()) as { loopStart: number; loopLen: number; loopEnabled: boolean })
+      .toMatchObject({ loopStart: 0, loopLen: 64, loopEnabled: true });
+    const lastLoopCall = h.runtimeCalls.setLoopCalls[h.runtimeCalls.setLoopCalls.length - 1];
+    expect(lastLoopCall).toMatchObject({ start: 0, len: 64 });
+
+    // User intentionally drags a custom sub-loop [16..32] -> live edit growing song to 96 beats MUST preserve [16..32].
+    h.bridge.setLoop(16, 16, true);
+    const v3 = `bpm: 128
+// test_loop_len: 96
+kick = Drum(#kick)
+`;
+    h.bridge.loadScript(v3);
+    expect(JSON.parse(h.bridge.getLoopState()) as { loopStart: number; loopLen: number; loopEnabled: boolean })
+      .toMatchObject({ loopStart: 16, loopLen: 16, loopEnabled: true });
   });
 });

@@ -249,6 +249,10 @@
             this.loopLengthBeats = 16.0;
             this.loopEnabled = true;
             this.hasExplicitLoop = false;
+            this.explicitLoopSource = 'none';
+            this.lastSummaryLoopStartBeat = -1.0;
+            this.lastSummaryLoopLengthBeats = -1.0;
+            this.lastSummaryLoopEnabled = null;
             this.lastScheduledStep16 = -1;
             this.frameCounter = 0;
             this.telemetryStrideBlocks = DEFAULT_TELEMETRY_STRIDE_BLOCKS;
@@ -265,6 +269,8 @@
             this.lastCompiledGraphJson = '';
             this.lastSummaryJson = '';
             this.compileReqSeq = 0;
+            this.pendingCompileSource = '';
+            this.pendingCompileQuantizeKey = '';
             this.scriptEventCount = 0;
             this.sampleRate = 48000;
             this.outputLatencySec = 0.0;
@@ -397,12 +403,20 @@
                     this.scriptEventCount = s.event_count;
                 if (typeof s.bpm === 'number' && s.bpm > 20.0)
                     this.bpm = s.bpm;
-                if (typeof s.loop_start_beat === 'number' && s.loop_start_beat >= 0.0)
+                if (typeof s.loop_start_beat === 'number' && s.loop_start_beat >= 0.0) {
                     this.loopStartBeat = s.loop_start_beat;
-                if (typeof s.loop_length_beats === 'number' && s.loop_length_beats > 0.0 && s.loop_length_beats < LOOP_DISABLE_SENTINEL_BEATS)
+                    this.lastSummaryLoopStartBeat = s.loop_start_beat;
+                }
+                if (typeof s.loop_length_beats === 'number' && s.loop_length_beats > 0.0 && s.loop_length_beats < LOOP_DISABLE_SENTINEL_BEATS) {
                     this.loopLengthBeats = s.loop_length_beats;
-                if (typeof s.loop_enabled === 'boolean')
+                    this.lastSummaryLoopLengthBeats = s.loop_length_beats;
+                    if (this.lastSummaryLoopStartBeat < 0.0)
+                        this.lastSummaryLoopStartBeat = 0.0;
+                }
+                if (typeof s.loop_enabled === 'boolean') {
                     this.loopEnabled = s.loop_enabled;
+                    this.lastSummaryLoopEnabled = s.loop_enabled;
+                }
                 if (bpb > 0.0)
                     this.beatsPerBar = bpb;
             }
@@ -450,14 +464,16 @@
                         this.wasmRuntime.register_sample_pcm?.(g.aliases[0], pcmArr, g.sr, g.ch);
                 }
             }
-            const explicitLoop = this.hasExplicitLoop ? { start: this.loopStartBeat, len: this.loopLengthBeats, enabled: this.loopEnabled } : null;
+            const explicitLoop = this.hasExplicitLoop ? { start: this.loopStartBeat, len: this.loopLengthBeats, enabled: this.loopEnabled, source: this.explicitLoopSource } : null;
             if (this.lastScriptSource || this.lastCompiledGraphJson) {
                 const s = this.lastScriptSource, g = this.lastCompiledGraphJson;
                 this.lastScriptSource = '';
                 this.lastCompiledGraphJson = '';
                 this._handleLoadScriptMsg({ type: 'load_script', source: s, ...(g ? { compiledGraphJson: g } : {}) });
-                if (explicitLoop)
+                if (explicitLoop) {
                     this.hasExplicitLoop = true;
+                    this.explicitLoopSource = explicitLoop.source;
+                }
             }
             this._restoreExplicitLoop(explicitLoop);
             if (this.currentSchedule)
@@ -524,13 +540,16 @@
             }
             this.port.postMessage({ type: 'wasm_ready', sampleRate: sr });
         }
+        _compileQuantizeKey(msg) { return `${typeof msg.quantized === 'boolean' ? String(msg.quantized) : ''}|${typeof msg.quantizeBeats === 'number' ? String(msg.quantizeBeats) : ''}|${typeof msg.quantizeBars === 'number' ? String(msg.quantizeBars) : ''}`; }
         _requestWorkerCompile(source, msg) {
             if (!this.studioWorkerPort)
                 return false;
-            const reqSeq = ++this.compileReqSeq;
+            const reqSeq = ++this.compileReqSeq, qKey = this._compileQuantizeKey(msg);
             const req = { type: 'compile_worklet_script', reqSeq, source, ...(typeof msg.quantized === 'boolean' ? { quantized: msg.quantized } : {}), ...(typeof msg.quantizeBeats === 'number' ? { quantizeBeats: msg.quantizeBeats } : {}), ...(typeof msg.quantizeBars === 'number' ? { quantizeBars: msg.quantizeBars } : {}) };
             try {
                 this.studioWorkerPort.postMessage(req);
+                this.pendingCompileSource = source;
+                this.pendingCompileQuantizeKey = qKey;
                 return true;
             }
             catch (err) {
@@ -542,6 +561,8 @@
             const reqSeq = typeof msg.reqSeq === 'number' ? msg.reqSeq : -1;
             if (!Number.isFinite(reqSeq) || reqSeq < this.compileReqSeq)
                 return;
+            this.pendingCompileSource = '';
+            this.pendingCompileQuantizeKey = '';
             if (msg.ok === true && typeof msg.compiledGraphJson === 'string' && msg.compiledGraphJson.length > 0)
                 return this._handleLoadScriptMsg({ ...msg, type: 'load_script', offloadToWorker: false, _fromWorkerSeq: reqSeq });
             if (msg.unsupported === true)
@@ -552,13 +573,19 @@
             this._resetIdleTelemetry();
             const nextSource = String(msg.source || ''), graphJson = typeof msg.compiledGraphJson === 'string' && msg.compiledGraphJson.length > 0 ? msg.compiledGraphJson : '', fromWorker = typeof msg._fromWorkerSeq === 'number';
             if (nextSource && nextSource === this.lastScriptSource && (!graphJson || !this.lastCompiledGraphJson || graphJson === this.lastCompiledGraphJson) && this.wasmRuntime && this.lastSummaryJson) {
-                if (!fromWorker)
+                if (!fromWorker) {
                     this.compileReqSeq += 1;
+                    this.pendingCompileSource = '';
+                    this.pendingCompileQuantizeKey = '';
+                }
                 return this._postScriptLoaded(this.lastSummaryJson);
             }
             if (!this.wasmRuntime || (!graphJson && !nextSource)) {
-                if (!fromWorker)
+                if (!fromWorker) {
                     this.compileReqSeq += 1;
+                    this.pendingCompileSource = '';
+                    this.pendingCompileQuantizeKey = '';
+                }
                 const pm = parseMeterBeatsPerBar(nextSource);
                 if (pm !== null)
                     this.beatsPerBar = pm;
@@ -567,11 +594,17 @@
                 return;
             }
             const rt = this.wasmRuntime, loadGraphFn = rt.load_compiled_graph, loadGraphQFn = rt.load_compiled_graph_quantized, loadSrcFn = rt.load_script, loadSrcQFn = rt.load_script_quantized;
-            if (!graphJson && this.studioWorkerPort !== null && msg.offloadToWorker !== false && typeof loadGraphFn === 'function' && this._requestWorkerCompile(nextSource, msg))
-                return;
-            if (!fromWorker)
+            if (!graphJson && this.studioWorkerPort !== null && msg.offloadToWorker !== false && typeof loadGraphFn === 'function') {
+                const qKey = this._compileQuantizeKey(msg);
+                if ((nextSource && nextSource === this.pendingCompileSource && qKey === this.pendingCompileQuantizeKey) || this._requestWorkerCompile(nextSource, msg))
+                    return;
+            }
+            if (!fromWorker) {
                 this.compileReqSeq += 1;
-            const useCompiled = graphJson.length > 0 && typeof loadGraphFn === 'function', explicitLoop = this.hasExplicitLoop ? { start: this.loopStartBeat, len: this.loopLengthBeats, enabled: this.loopEnabled } : null;
+                this.pendingCompileSource = '';
+                this.pendingCompileQuantizeKey = '';
+            }
+            const useCompiled = graphJson.length > 0 && typeof loadGraphFn === 'function', prevSumLoop = this.lastSummaryLoopLengthBeats > 0.0 ? { start: Math.max(0.0, this.lastSummaryLoopStartBeat), len: this.lastSummaryLoopLengthBeats, enabled: this.lastSummaryLoopEnabled } : null, explicitLoop = this.hasExplicitLoop ? { start: this.loopStartBeat, len: this.loopLengthBeats, enabled: this.loopEnabled, source: this.explicitLoopSource } : null;
             if (!useCompiled && (!nextSource || typeof loadSrcFn !== 'function')) {
                 const pm = parseMeterBeatsPerBar(nextSource);
                 if (pm !== null)
@@ -593,11 +626,16 @@
                 this.lastSummaryJson = summaryJson;
                 this.scriptReloadCount += 1;
                 this._applyLoadedScriptSummary(summaryJson);
-                if (this.isPlaying)
+                const keepExplicit = this.isPlaying && explicitLoop !== null && !(prevSumLoop !== null && Math.abs(explicitLoop.start - prevSumLoop.start) <= 1e-3 && Math.abs(explicitLoop.len - prevSumLoop.len) <= 1e-3 && (prevSumLoop.enabled === null || explicitLoop.enabled === prevSumLoop.enabled)) && !(prevSumLoop === null && explicitLoop.source === 'transport' && explicitLoop.start <= 1e-6 && Math.abs(explicitLoop.len - 16.0) <= 1e-3 && explicitLoop.enabled);
+                if (keepExplicit)
                     this._restoreExplicitLoop(explicitLoop);
                 else {
                     this.hasExplicitLoop = false;
-                    this.hasPrevSample = false;
+                    this.explicitLoopSource = 'none';
+                    if (this.isPlaying)
+                        this._syncRuntimeLoop();
+                    else
+                        this.hasPrevSample = false;
                 }
                 rt.set_playing?.(this.isPlaying);
                 if (!this.isPlaying && typeof rt.current_beat === 'function')
@@ -671,6 +709,8 @@
             const rawLoopEnabled = typeof msg.loop_enabled === 'boolean' ? msg.loop_enabled : (typeof msg.loopEnabled === 'boolean' ? msg.loopEnabled : undefined);
             if (rawLoopStart !== undefined || rawLoopEnd !== undefined || rawLoopEnabled !== undefined) {
                 this.hasExplicitLoop = true;
+                if (this.explicitLoopSource === 'none')
+                    this.explicitLoopSource = 'transport';
                 if (rawLoopStart !== undefined)
                     this.loopStartBeat = Math.max(0.0, rawLoopStart);
                 if (rawLoopEnd !== undefined) {
@@ -1120,6 +1160,7 @@
                 }
                 case 'set_loop': {
                     this.hasExplicitLoop = true;
+                    this.explicitLoopSource = 'user';
                     const ns = Math.max(0.0, Number(msg.startBeat || 0.0)), rawLen = Number(msg.lengthBeats || 16.0), isSentinelOff = !Number.isFinite(rawLen) || rawLen >= LOOP_DISABLE_SENTINEL_BEATS;
                     const nextEnabled = typeof msg.enabled === 'boolean' ? msg.enabled : (typeof msg.loopEnabled === 'boolean' ? msg.loopEnabled : !isSentinelOff);
                     const nl = isSentinelOff ? (this.loopLengthBeats > 0.0 && this.loopLengthBeats < LOOP_DISABLE_SENTINEL_BEATS ? this.loopLengthBeats : 16.0) : Math.max(MIN_LOOP_BEATS, rawLen);
@@ -1708,7 +1749,8 @@
                 state.lastSentLoopStart = undefined;
                 state.lastSentLoopLen = undefined;
                 state.lastSentLoopEnabled = undefined;
-                state.hasWrappedLoop = false;
+                if (!state.isPlaying)
+                    state.hasWrappedLoop = false;
             }
             if (data.type === 'take_recording_started' && data.transportStarted === true) {
                 state.isPlaying = true;
@@ -1723,7 +1765,7 @@
             if (typeof data.beatsPerBar === 'number' && data.beatsPerBar > 0.0)
                 state.beatsPerBar = data.beatsPerBar;
             if (typeof data.bpm === 'number' && Number.isFinite(data.bpm) && data.bpm > 20.0 && Math.abs(state.currentBpm - data.bpm) >= 1e-6) {
-                if (state.isPlaying && typeof data.currentBeat !== 'number') {
+                if (state.isPlaying && (typeof data.currentBeat !== 'number' || data.type === 'script_loaded')) {
                     const cur = TonaRustAudioWorkletProcessor.computeCurrentBeat(state, audioCtx);
                     state.anchorBeat = cur;
                     state.anchorTime = TonaRustAudioWorkletProcessor.nowClock(audioCtx);
@@ -1740,7 +1782,7 @@
                 if (typeof data.loopEnabled === 'boolean')
                     state.loopEnabled = data.loopEnabled;
             }
-            if (typeof data.currentBeat === 'number' && Number.isFinite(data.currentBeat) && (state.isPlaying || (data.type !== 'telemetry' && data.type !== 'script_loaded'))) {
+            if (typeof data.currentBeat === 'number' && Number.isFinite(data.currentBeat) && data.type !== 'script_loaded' && (state.isPlaying || data.type !== 'telemetry')) {
                 const prevAnchor = typeof state.anchorBeat === 'number' ? state.anchorBeat : state.currentBeat;
                 if (!state.isPlaying)
                     state.hasWrappedLoop = false;

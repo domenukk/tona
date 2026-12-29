@@ -898,18 +898,38 @@ impl AudioRuntime {
         let immediate_swap = next_swap_beat <= self.current_beat + 1e-4;
         self.commit_hot_reload_events(next_swap_beat, expanded, new_automations);
         self.sync_metronome_and_graph_caches(&compiled, false);
-        let nodes_snapshot = compiled.nodes.clone();
-        let mut combined_voice_events = self.sorted_events.clone();
-        if let Some((_, ref pending_evs, _)) = self.pending_quantized_events {
-            combined_voice_events.extend_from_slice(pending_evs);
+        let has_voice_work = compiled.nodes.values().any(|cfg| {
+            cfg.params.contains_key("voice_phrase_legato")
+                || cfg.params.contains_key("voice_syllables")
+        }) || self
+            .sorted_events
+            .iter()
+            .any(|ev| ev.event_type == "load_voice_phrase")
+            || self
+                .pending_quantized_events
+                .as_ref()
+                .is_some_and(|(_, evs, _)| {
+                    evs.iter().any(|ev| ev.event_type == "load_voice_phrase")
+                });
+        if has_voice_work {
+            let nodes_snapshot = compiled.nodes.clone();
+            let mut combined_voice_events = self.sorted_events.clone();
+            if let Some((_, ref pending_evs, _)) = self.pending_quantized_events {
+                combined_voice_events.extend_from_slice(pending_evs);
+            }
+            self.current_graph = Some(compiled);
+            self.rebuild_downstream_pitch_lock_cache();
+            self.rebuild_precomputed_voice_phrases(
+                &nodes_snapshot,
+                &combined_voice_events,
+                false,
+                immediate_swap,
+            );
+        } else {
+            self.precomputed_voice_phrases.clear();
+            self.voice_node_runtime_state.clear();
+            self.current_graph = Some(compiled);
+            self.rebuild_downstream_pitch_lock_cache();
         }
-        self.current_graph = Some(compiled);
-        self.rebuild_downstream_pitch_lock_cache();
-        self.rebuild_precomputed_voice_phrases(
-            &nodes_snapshot,
-            &combined_voice_events,
-            false,
-            immediate_swap,
-        );
     }
 }

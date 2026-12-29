@@ -600,6 +600,9 @@ fn test_ml70d3_all_161_modules_struct_size_and_zero_rt_allocs_48k_96k_and_subblo
     set_allow_pool_expansion(true);
     let mut pool = AudioBufferPool::new();
     pool.ensure_warm(512);
+    // Warm one-time `DEFAULT_TRANSPORT` lazy static before entering zero-alloc scopes.
+    let warm_ctx = ProcessContext::new(SR_48K, STEREO, 0);
+    assert!(warm_ctx.transport.bpm.is_finite());
 
     for entry in &factories {
         let mut node = (entry.make)();

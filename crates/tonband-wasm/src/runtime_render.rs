@@ -533,9 +533,13 @@ impl WasmAudioRuntime {
         // Count how many distinct sample references each sampler node uses so single-sample tracks
         // skip `LoadSample` entirely during live seek.
         let mut distinct_per_node: Vec<(NodeId, Vec<&str>)> = Vec::new();
+        let mut has_any_sampler = false;
         for slot in &self.lookup.nodes {
-            if slot.is_sampler && !slot.sample_path.is_empty() {
-                distinct_per_node.push((slot.node_id, vec![slot.sample_path.as_str()]));
+            if slot.is_sampler {
+                has_any_sampler = true;
+                if !slot.sample_path.is_empty() {
+                    distinct_per_node.push((slot.node_id, vec![slot.sample_path.as_str()]));
+                }
             }
         }
         let active_events = self
@@ -543,33 +547,49 @@ impl WasmAudioRuntime {
             .pending_quantized_events
             .as_ref()
             .map_or(&self.runtime.sorted_events, |(_, evs, _)| evs);
-        for ev in active_events {
-            if ev.event_type != "note_on" {
-                continue;
-            }
-            let Some(raw_slot) = self.lookup.nodes.iter().find(|n| n.name == ev.target_id) else {
-                continue;
-            };
-            let slot = if !raw_slot.is_generator
-                && let Some(gi) = raw_slot.generator_fallback_idx
-            {
-                &self.lookup.nodes[gi]
-            } else {
-                raw_slot
-            };
-            if !slot.is_sampler {
-                continue;
-            }
-            if let Some(s) = ev.params.get("sample").and_then(serde_json::Value::as_str) {
-                if let Some((_, list)) = distinct_per_node
-                    .iter_mut()
-                    .find(|(nid, _)| *nid == slot.node_id)
+        let lookup_node_slot =
+            |target_id: &str| -> Option<&crate::precomputed_lookup::PrecomputedNodeSlot> {
+                let idx = match self
+                    .lookup
+                    .nodes
+                    .binary_search_by(|n| n.name.as_str().cmp(target_id))
                 {
-                    if !list.contains(&s) {
-                        list.push(s);
+                    Ok(idx) => idx,
+                    Err(_insert_pos) => return None,
+                };
+                let raw_slot = &self.lookup.nodes[idx];
+                Some(
+                    if !raw_slot.is_generator
+                        && let Some(gi) = raw_slot.generator_fallback_idx
+                    {
+                        &self.lookup.nodes[gi]
+                    } else {
+                        raw_slot
+                    },
+                )
+            };
+        if has_any_sampler {
+            for ev in active_events {
+                if ev.event_type != "note_on" {
+                    continue;
+                }
+                let Some(slot) = lookup_node_slot(&ev.target_id) else {
+                    continue;
+                };
+                if !slot.is_sampler {
+                    continue;
+                }
+                if let Some(s) = ev.params.get("sample").and_then(serde_json::Value::as_str) {
+                    if let Some((_, list)) = distinct_per_node
+                        .iter_mut()
+                        .find(|(nid, _)| *nid == slot.node_id)
+                    {
+                        if !list.contains(&s) {
+                            list.push(s);
+                        }
+                    } else {
+                        distinct_per_node.push((slot.node_id, vec![s]));
                     }
-                } else {
-                    distinct_per_node.push((slot.node_id, vec![s]));
                 }
             }
         }
@@ -578,15 +598,8 @@ impl WasmAudioRuntime {
             if ev.event_type != "note_on" {
                 continue;
             }
-            let Some(raw_slot) = self.lookup.nodes.iter().find(|n| n.name == ev.target_id) else {
+            let Some(slot) = lookup_node_slot(&ev.target_id) else {
                 continue;
-            };
-            let slot = if !raw_slot.is_generator
-                && let Some(gi) = raw_slot.generator_fallback_idx
-            {
-                &self.lookup.nodes[gi]
-            } else {
-                raw_slot
             };
             let dur = ev
                 .params

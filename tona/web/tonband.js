@@ -24,7 +24,7 @@
         const loopM = /(?:^|\n)\s*loop\s+([1-9][0-9]*(?:\.[1-9][0-9]*)?)\s*\.\.\s*([1-9][0-9]*(?:\.[1-9][0-9]*)?)(?:[ \t]+(off)\b)?/i.exec(trimmed);
         const sB = loopM ? parseSongPos(loopM[1], bpb) : null, eB = loopM ? parseSongPos(loopM[2], bpb) : null;
         const _loop = loopM && sB !== null && eB !== null && eB > sB && Object.assign(st, { loopStart: Math.max(0.0, sB), loopLen: Math.max(MIN_LOOP_BEATS, eB - sB), loopEnabled: (loopM[3] || "").toLowerCase() !== "off" });
-        Object.assign(st, { hasScriptEvents: trimmed.length > 0, currentBpm: bpmM && Number(bpmM[1]) > 20.0 ? Number(bpmM[1]) : st.currentBpm, beatsPerBar: bpb, hasWrappedLoop: false, lastSentLoopStart: st.loopStart, lastSentLoopLen: st.loopLen, lastSentLoopEnabled: st.loopEnabled, lastSentBpm: bpmM && Number(bpmM[1]) > 20.0 ? Number(bpmM[1]) : st.currentBpm });
+        Object.assign(st, { hasScriptEvents: trimmed.length > 0, currentBpm: bpmM && Number(bpmM[1]) > 20.0 ? Number(bpmM[1]) : st.currentBpm, beatsPerBar: bpb, hasWrappedLoop: st.isPlaying ? Boolean(st.hasWrappedLoop) : false, lastSentLoopStart: st.loopStart, lastSentLoopLen: st.loopLen, lastSentLoopEnabled: st.loopEnabled, lastSentBpm: bpmM && Number(bpmM[1]) > 20.0 ? Number(bpmM[1]) : st.currentBpm });
         void _decl;
         void _loop;
     };

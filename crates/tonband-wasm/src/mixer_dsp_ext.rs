@@ -17,7 +17,7 @@ use audio_engine::{
 use tonalang::{
     audio_engine_bridge::resolve_canonical_module,
     evaluator::routing_graph::is_generator_module,
-    lens::mix::extract_track_mix_extensions,
+    lens::mix::{MixMetaTable, extract_all_mix_meta_flags},
     types::{
         AudioConnection, AudioNodeConfig, CompiledGraph,
         constants::{DEFAULT_RENDER_SAMPLE_RATE_HZ, MODULE_AMPLIFIER, NODE_MASTER},
@@ -213,7 +213,11 @@ impl GraphNode for TrackPolarityNode {
     }
 }
 
-fn find_track_audio_tail<'a>(graph: &'a CompiledGraph, start_name: &'a str) -> &'a str {
+fn find_track_audio_tail<'a>(
+    graph: &'a CompiledGraph,
+    start_name: &'a str,
+    incoming_audio_counts: &HashMap<&str, usize>,
+) -> &'a str {
     let mut current = start_name;
     let max_hops = graph.nodes.len().max(1);
     for _ in 0..max_hops {
@@ -231,16 +235,9 @@ fn find_track_audio_tail<'a>(graph: &'a CompiledGraph, start_name: &'a str) -> &
                 && !is_return_bus_name(&c.target_id)
                 && graph.nodes.get(&c.target_id).is_some_and(|n| {
                     !n.params.contains_key(BUS_MEMBERS_PARAM)
-                        && graph
-                            .connections
-                            .iter()
-                            .filter(|e| {
-                                e.target_id == c.target_id
-                                    && !e.is_modulation
-                                    && e.target_param.is_none()
-                            })
-                            .count()
-                            <= 1
+                        && incoming_audio_counts
+                            .get(c.target_id.as_str())
+                            .is_none_or(|&cnt| cnt <= 1)
                 })
         });
         if let Some(edge) = next_edge {
@@ -285,8 +282,9 @@ struct PreFaderSendSpec {
 }
 
 /// Injects per-track polarity placeholders (`<track>_phase`) and parallel pre-fader send taps
-/// (`<track>_prefader_send_<bus>`) into `graph` off the RT thread prior to loading.
-pub fn prepare_graph_for_mixer_extensions(graph: &mut CompiledGraph, source: &str) {
+/// (`<track>_prefader_send_<bus>`) into `graph` off the RT thread prior to loading, reusing a
+/// pre-parsed [`MixMetaTable`] to avoid redundant source scans during live hot-reload.
+pub fn prepare_graph_for_mixer_extensions(graph: &mut CompiledGraph, mix_meta: &MixMetaTable) {
     let mut track_names: Vec<String> = graph
         .nodes
         .iter()
@@ -295,12 +293,31 @@ pub fn prepare_graph_for_mixer_extensions(graph: &mut CompiledGraph, source: &st
         .collect();
     track_names.sort_unstable();
 
-    for track_name in &track_names {
-        let phase_id = format!("{track_name}{PHASE_SUFFIX}");
-        if graph.nodes.contains_key(&phase_id) {
-            continue;
+    let track_tails: Vec<(String, String)> = {
+        let mut incoming_audio_counts: HashMap<&str, usize> =
+            HashMap::with_capacity(graph.nodes.len());
+        for conn in &graph.connections {
+            if !conn.is_modulation && conn.target_param.is_none() {
+                *incoming_audio_counts
+                    .entry(conn.target_id.as_str())
+                    .or_insert(0) += 1;
+            }
         }
-        let tail_name = find_track_audio_tail(graph, track_name).to_string();
+        track_names
+            .iter()
+            .filter_map(|track_name| {
+                let phase_id = format!("{track_name}{PHASE_SUFFIX}");
+                if graph.nodes.contains_key(&phase_id) {
+                    return None;
+                }
+                let tail_name =
+                    find_track_audio_tail(graph, track_name, &incoming_audio_counts).to_string();
+                Some((phase_id, tail_name))
+            })
+            .collect()
+    };
+
+    for (phase_id, tail_name) in track_tails {
         let mut params = HashMap::new();
         params.insert(String::from(PARAM_GAIN), serde_json::Value::from(1.0_f64));
 
@@ -353,7 +370,6 @@ pub fn prepare_graph_for_mixer_extensions(graph: &mut CompiledGraph, source: &st
                 })
                 .map_or_else(|| track_name.clone(), |c| c.source_id.clone())
         };
-        let ext = extract_track_mix_extensions(source, track_name);
         let mut matching_sends: Vec<String> = graph
             .nodes
             .keys()
@@ -385,10 +401,7 @@ pub fn prepare_graph_for_mixer_extensions(graph: &mut CompiledGraph, source: &st
                 .and_then(|cfg| cfg.params.get(PARAM_GAIN))
                 .and_then(serde_json::Value::as_f64)
                 .unwrap_or(1.0);
-            let is_pre_fader = ext
-                .pre_fader_sends
-                .iter()
-                .any(|b| b.eq_ignore_ascii_case(bus_suffix));
+            let is_pre_fader = mix_meta.has_pre_fader_send(track_name, bus_suffix);
             send_specs.push(PreFaderSendSpec {
                 post_send_id: send_id,
                 pre_send_id,
@@ -442,13 +455,19 @@ impl WasmAudioRuntime {
     /// `<track>_phase` slot off the RT thread immediately after graph loading (reusing existing
     /// instances across smooth hot-reloads so live `invert_phase` toggles ramp click-free).
     pub(crate) fn install_track_polarity_nodes(&mut self, source: &str) {
+        let mix_meta = extract_all_mix_meta_flags(source);
+        self.install_track_polarity_nodes_with_meta(&mix_meta);
+    }
+
+    /// Variant of [`Self::install_track_polarity_nodes`] reusing a pre-parsed [`MixMetaTable`].
+    pub(crate) fn install_track_polarity_nodes_with_meta(&mut self, mix_meta: &MixMetaTable) {
         let track_count = self.lookup.tracks.len();
         for idx in 0..track_count {
             let Some(phase_id) = self.lookup.tracks[idx].phase_node_id else {
                 continue;
             };
             let track_name = self.lookup.tracks[idx].name.as_str();
-            let inverted = extract_track_mix_extensions(source, track_name).phase_inverted;
+            let inverted = mix_meta.is_phase_inverted(track_name);
             if let Some(&dense_id) = self.runtime.context.state.node_id_to_dense.get(&phase_id)
                 && let Some(slot) = self.runtime.context.state.nodes.get_mut(dense_id)
             {

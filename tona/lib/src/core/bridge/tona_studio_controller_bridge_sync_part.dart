@@ -21,6 +21,7 @@ extension TonaStudioControllerBridgeSyncExt on TonaStudioController {
     String newSource,
     TonaDocumentLens incomingLens,
   ) {
+    final bool hadExistingSource = _sourceCode.trim().isNotEmpty;
     _sourceCode = newSource;
     _stemBufferMainSnapshots.clear();
     _workspaceFileSources['main.tona'] = _sourceCode;
@@ -33,7 +34,10 @@ extension TonaStudioControllerBridgeSyncExt on TonaStudioController {
       _lens = incomingLens;
     }
     detailEditor.setSampleChops(SampleChopLens.extractFromScript(_sourceCode));
-    arranger.onScriptLoaded(_sourceCode);
+    arranger.onScriptLoaded(
+      _sourceCode,
+      clearExistingClips: !hadExistingSource,
+    );
     _applyParsedSongClipsToArranger(_sourceCode);
     final parsedBpm = TonaStudioControllerIoScriptDelegates._parseBpmFromSource(
       _sourceCode,
