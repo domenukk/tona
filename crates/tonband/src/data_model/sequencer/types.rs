@@ -135,6 +135,45 @@ pub enum TrigCondition {
     Random,
 }
 
+/// Evaluation context for [`TrigCondition::evaluate`] (zero-alloc, pure-`f32`).
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct TrigContext {
+    /// Zero-based loop iteration count for the owning pattern/clip.
+    pub cycle_count: u32,
+    /// Whether the previous conditional trig on the same track fired.
+    pub last_fired: bool,
+    /// Whether the previous conditional trig on the neighbor track fired.
+    pub last_fired_prev: bool,
+    /// Whether performance `FILL` mode is currently active.
+    pub fill_mode: bool,
+    /// Uniform random sample in `[0.0, 1.0)` for probabilistic evaluation.
+    pub random_coin: f32,
+}
+
+impl TrigCondition {
+    /// Evaluates whether this trigger condition passes under `ctx`.
+    #[inline]
+    #[must_use]
+    pub fn evaluate(self, ctx: TrigContext) -> bool {
+        match self {
+            Self::Always => true,
+            Self::Cycle(a, b) => {
+                let len = u32::from(b).max(1);
+                (ctx.cycle_count % len) == u32::from(a.saturating_sub(1))
+            }
+            Self::First => ctx.cycle_count == 0,
+            Self::NotFirst => ctx.cycle_count > 0,
+            Self::Pre => ctx.last_fired,
+            Self::NotPre => !ctx.last_fired,
+            Self::Fill => ctx.fill_mode,
+            Self::NotFill => !ctx.fill_mode,
+            Self::Neighbour => ctx.last_fired_prev,
+            Self::NotNeighbour => !ctx.last_fired_prev,
+            Self::Random => ctx.random_coin < 0.5,
+        }
+    }
+}
+
 impl core::fmt::Display for TrigCondition {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         match self {

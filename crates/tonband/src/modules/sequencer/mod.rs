@@ -7,11 +7,15 @@ pub mod clock;
 pub mod commands;
 pub mod engine;
 pub mod graph;
+/// Allocation-free, lock-free per-clip step motion / parameter-lock lanes.
+pub mod motion;
 pub mod node;
 /// Polyrhythmic sequencer extensions (independent time signatures, polymeter, swing).
 pub mod polyrhythm;
 pub mod process;
 pub mod recorder;
+/// Allocation-free, pure-`f32` trigger condition catalog and multi-hit retrigger queue.
+pub mod retrig;
 pub mod types;
 
 pub use commands::SequencerCommand;

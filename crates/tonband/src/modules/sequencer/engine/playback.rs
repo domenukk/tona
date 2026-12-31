@@ -145,23 +145,13 @@ impl SequencerEngine {
         fill_mode: bool,
         random_coin: f32,
     ) -> bool {
-        use crate::data_model::TrigCondition;
-        match condition {
-            TrigCondition::Always => true,
-            TrigCondition::Cycle(a, b) => {
-                let b = u32::from(b).max(1);
-                (cycle_count % b) == u32::from(a.saturating_sub(1))
-            }
-            TrigCondition::First => cycle_count == 0,
-            TrigCondition::NotFirst => cycle_count > 0,
-            TrigCondition::Pre => last_fired,
-            TrigCondition::NotPre => !last_fired,
-            TrigCondition::Fill => fill_mode,
-            TrigCondition::NotFill => !fill_mode,
-            TrigCondition::Neighbour => last_fired_prev,
-            TrigCondition::NotNeighbour => !last_fired_prev,
-            TrigCondition::Random => random_coin < 0.5,
-        }
+        condition.evaluate(crate::data_model::TrigContext {
+            cycle_count,
+            last_fired,
+            last_fired_prev,
+            fill_mode,
+            random_coin,
+        })
     }
 
     pub(super) fn calculate_pitch_for_track(

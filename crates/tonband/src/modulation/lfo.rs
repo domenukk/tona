@@ -7,28 +7,123 @@ use core::fmt::Debug;
 
 use serde::{Deserialize, Serialize};
 
-use crate::fast_math::trig::fast_sin;
+use crate::fast_math::{fmod_pos_f32, trig::fast_sin};
 
 /// LFO periodic waveform shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum LfoWaveform {
     /// Pure sinusoidal modulation.
     #[default]
-    Sine,
+    Sine = 0,
     /// Linear ramp triangle.
-    Triangle,
+    Triangle = 1,
     /// Ascending sawtooth.
-    SawUp,
+    SawUp = 2,
     /// Descending sawtooth.
-    SawDown,
+    SawDown = 3,
     /// Bipolar square wave.
-    Square,
+    Square = 4,
     /// Stepped random sample and hold.
-    SampleAndHold,
+    SampleAndHold = 5,
+    /// Smooth exponential decay (`+1.0 -> -1.0`), ideal for pump/sidechain or one-shot envelopes.
+    ExpDecay = 6,
+}
+
+impl LfoWaveform {
+    /// All waveform variants in discriminant order.
+    pub const ALL: [Self; 7] = [
+        Self::Sine,
+        Self::Triangle,
+        Self::SawUp,
+        Self::SawDown,
+        Self::Square,
+        Self::SampleAndHold,
+        Self::ExpDecay,
+    ];
+
+    /// Converts a raw index into a waveform (defaults to [`Self::Sine`]).
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Triangle,
+            2 => Self::SawUp,
+            3 => Self::SawDown,
+            4 => Self::Square,
+            5 => Self::SampleAndHold,
+            6 => Self::ExpDecay,
+            _ => Self::Sine,
+        }
+    }
+
+    /// Evaluates `waveform` at normalized phase `phase` in `[0.0, 1.0)` (pure `f32`, `0` soft-float).
+    #[inline]
+    #[must_use]
+    pub fn sample_at(self, phase: f32, sh_val: f32) -> f32 {
+        match self {
+            Self::Sine => fast_sin(phase * core::f32::consts::TAU),
+            Self::Triangle => {
+                if phase < 0.5 {
+                    4.0 * phase - 1.0
+                } else {
+                    3.0 - 4.0 * phase
+                }
+            }
+            Self::SawUp => 2.0 * phase - 1.0,
+            Self::SawDown => 1.0 - 2.0 * phase,
+            Self::Square => {
+                if phase < 0.5 {
+                    1.0
+                } else {
+                    -1.0
+                }
+            }
+            Self::SampleAndHold => sh_val,
+            Self::ExpDecay => {
+                let inv = (1.0 - phase).clamp(0.0, 1.0);
+                let curve = inv * inv * inv;
+                2.0 * curve - 1.0
+            }
+        }
+    }
+}
+
+/// How an [`LfoModulator`] resets or stops its cycle.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[repr(u8)]
+pub enum LfoTrigMode {
+    /// Runs continuously without resetting.
+    #[default]
+    Free = 0,
+    /// Resets phase to 0 on bar boundaries.
+    Sync = 1,
+    /// Resets phase to 0 on every note trigger.
+    Note = 2,
+    /// Runs one cycle on each note trigger, then holds its resting end value (`-1.0`).
+    OneShot = 3,
+}
+
+impl LfoTrigMode {
+    /// All trigger modes in discriminant order.
+    pub const ALL: [Self; 4] = [Self::Free, Self::Sync, Self::Note, Self::OneShot];
+
+    /// Converts a raw index into a trigger mode (defaults to [`Self::Free`]).
+    #[inline]
+    #[must_use]
+    pub const fn from_u8(raw: u8) -> Self {
+        match raw {
+            1 => Self::Sync,
+            2 => Self::Note,
+            3 => Self::OneShot,
+            _ => Self::Free,
+        }
+    }
 }
 
 /// DAW musical beat sync subdivisions.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[repr(u8)]
 pub enum SyncSubdivision {
     ThirtySecond = 0,
     Sixteenth = 1,
@@ -39,6 +134,8 @@ pub enum SyncSubdivision {
     TwoBars = 6,
     FourBars = 7,
     EightBars = 8,
+    SixteenthTriplet = 9,
+    EighthTriplet = 10,
 }
 
 /// Default time-signature numerator (`4/4`).
@@ -84,6 +181,8 @@ impl SyncSubdivision {
             Self::TwoBars => bar_beats * 2.0,
             Self::FourBars => bar_beats * 4.0,
             Self::EightBars => bar_beats * 8.0,
+            Self::SixteenthTriplet => 1.0 / 6.0,
+            Self::EighthTriplet => 1.0 / 3.0,
         }
     }
 
@@ -117,6 +216,8 @@ impl SyncSubdivision {
             Self::TwoBars => bar_beats * 2.0,
             Self::FourBars => bar_beats * 4.0,
             Self::EightBars => bar_beats * 8.0,
+            Self::SixteenthTriplet => 1.0 / 6.0,
+            Self::EighthTriplet => 1.0 / 3.0,
         }
     }
 }
@@ -128,37 +229,63 @@ pub struct LfoModulator {
     pub is_synced: bool,
     pub sync_rate: SyncSubdivision,
     pub free_frequency_hz: f32,
+    pub trig_mode: LfoTrigMode,
     pub phase: f32, // [0.0, 1.0)
     pub current_output: f32,
     sample_and_hold_val: f32,
     rng_state: u64,
+    one_shot_done: bool,
 }
 
 impl Default for LfoModulator {
     fn default() -> Self {
+        Self::new_const()
+    }
+}
+
+impl LfoModulator {
+    /// Const constructor for static or fixed-array initialization without heap allocation.
+    #[must_use]
+    pub const fn new_const() -> Self {
         Self {
             waveform: LfoWaveform::Sine,
             is_synced: true,
             sync_rate: SyncSubdivision::Quarter,
             free_frequency_hz: 2.0,
+            trig_mode: LfoTrigMode::Free,
             phase: 0.0,
             current_output: 0.0,
             sample_and_hold_val: 0.0,
             rng_state: 0x9E37_79B9_7F4A_7C15,
+            one_shot_done: false,
         }
     }
-}
 
-impl LfoModulator {
     #[must_use]
     pub fn new() -> Self {
         Self::default()
     }
 
-    /// Resets LFO phase to 0.0 on note-on trigger.
+    /// Resets LFO phase to 0.0 on note-on trigger (and arms [`LfoTrigMode::OneShot`]).
     pub fn retrigger(&mut self) {
         self.phase = 0.0;
+        self.one_shot_done = false;
         self.sample_and_hold_val = self.next_random();
+        self.current_output = self.waveform.sample_at(0.0, self.sample_and_hold_val);
+    }
+
+    /// Resets phase when [`Self::trig_mode`] is [`LfoTrigMode::Sync`].
+    pub fn sync_to_bar(&mut self) {
+        if self.trig_mode == LfoTrigMode::Sync {
+            self.retrigger();
+        }
+    }
+
+    /// Retriggers phase when [`Self::trig_mode`] is [`LfoTrigMode::Note`] or [`LfoTrigMode::OneShot`].
+    pub fn on_note_trigger(&mut self) {
+        if matches!(self.trig_mode, LfoTrigMode::Note | LfoTrigMode::OneShot) {
+            self.retrigger();
+        }
     }
 
     /// Advances the LFO phase by one audio sample and returns the current output in `[-1.0, 1.0]`.
@@ -184,7 +311,23 @@ impl LfoModulator {
         numerator: u16,
         denominator: u16,
     ) -> f32 {
+        self.advance_block_f32_with_time_sig(1, sample_rate, bpm, numerator, denominator)
+    }
+
+    /// Pure-`f32` block advance (`0` soft-float, `0` `fmodf`) respecting `numerator/denominator`.
+    pub fn advance_block_f32_with_time_sig(
+        &mut self,
+        block_frames: u16,
+        sample_rate: f32,
+        bpm: f32,
+        numerator: u16,
+        denominator: u16,
+    ) -> f32 {
         const SECONDS_PER_MINUTE_F32: f32 = 60.0;
+        if self.trig_mode == LfoTrigMode::OneShot && self.one_shot_done {
+            self.current_output = 0.0;
+            return self.current_output;
+        }
         let freq = if self.is_synced {
             let beats_per_cycle = self
                 .sync_rate
@@ -194,35 +337,22 @@ impl LfoModulator {
             self.free_frequency_hz
         };
 
-        let phase_inc = (freq / sample_rate).max(0.0);
-        let prev_phase = self.phase;
-        self.phase = (self.phase + phase_inc) % 1.0;
-
-        if self.phase < prev_phase {
+        let phase_inc = (freq * f32::from(block_frames) / sample_rate.max(1.0)).max(0.0);
+        let next = self.phase + phase_inc;
+        if next >= 1.0 {
+            if self.trig_mode == LfoTrigMode::OneShot {
+                self.phase = 0.0;
+                self.one_shot_done = true;
+                self.current_output = 0.0;
+                return self.current_output;
+            }
+            self.phase = fmod_pos_f32(next, 1.0);
             self.sample_and_hold_val = self.next_random();
+        } else {
+            self.phase = next;
         }
 
-        self.current_output = match self.waveform {
-            LfoWaveform::Sine => fast_sin(self.phase * core::f32::consts::TAU),
-            LfoWaveform::Triangle => {
-                if self.phase < 0.5 {
-                    4.0 * self.phase - 1.0
-                } else {
-                    3.0 - 4.0 * self.phase
-                }
-            }
-            LfoWaveform::SawUp => 2.0 * self.phase - 1.0,
-            LfoWaveform::SawDown => 1.0 - 2.0 * self.phase,
-            LfoWaveform::Square => {
-                if self.phase < 0.5 {
-                    1.0
-                } else {
-                    -1.0
-                }
-            }
-            LfoWaveform::SampleAndHold => self.sample_and_hold_val,
-        };
-
+        self.current_output = self.waveform.sample_at(self.phase, self.sample_and_hold_val);
         self.current_output
     }
 
