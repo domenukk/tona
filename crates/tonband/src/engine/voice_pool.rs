@@ -101,7 +101,11 @@ impl<T: StackNote, const N: usize> NoteStack<T, N> {
         let mut i = 0;
         while i < self.len {
             if self.items[i].note() == note {
-                self.items.copy_within(i + 1..self.len, i);
+                let mut j = i;
+                while j + 1 < self.len {
+                    self.items[j] = self.items[j + 1];
+                    j += 1;
+                }
                 self.len -= 1;
                 return true;
             }
@@ -119,7 +123,11 @@ impl<T: StackNote, const N: usize> NoteStack<T, N> {
         }
         let _removed = self.remove(entry.note());
         if self.len == N {
-            self.items.copy_within(1..N, 0);
+            let mut j = 0;
+            while j + 1 < N {
+                self.items[j] = self.items[j + 1];
+                j += 1;
+            }
             self.len -= 1;
         }
         self.items[self.len] = entry;
