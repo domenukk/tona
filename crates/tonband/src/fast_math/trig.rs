@@ -21,8 +21,19 @@ const SIN_MINIMAX_C7: f32 = -0.000_198_1;
 #[cfg(feature = "simd")]
 const SIN_MINIMAX_C9: f32 = 0.000_002_606_728;
 
+/// Length of the quarter-wave `[0, π/2]` sine lookup table (`256` segments + `1` endpoint).
+pub const QUARTER_WAVE_SIN_LUT_LEN: usize = QUARTER_WAVE_LUT_LEN;
+/// Shared quarter-wave `[0, π/2]` sine lookup table (`1,028 B`), exported so bare-metal MCUs
+/// can copy it into SRAM `.data` instead of duplicating a 4.1 KiB full-wave table.
+pub const QUARTER_WAVE_SIN_LUT: [f32; QUARTER_WAVE_LUT_LEN] = SIN_LUT;
+
 const QUARTER_WAVE_LUT_SIZE: usize = 256;
 const QUARTER_WAVE_LUT_LEN: usize = QUARTER_WAVE_LUT_SIZE + 1;
+const QUARTER_WAVE_INDEX_MASK: u32 = (QUARTER_WAVE_LUT_SIZE as u32) - 1;
+const QUARTER_WAVE_QUAD_SHIFT_NORM: u32 = 8;
+const QUARTER_WAVE_QUAD_SHIFT_U32: u32 = 30;
+const QUARTER_WAVE_MIRROR_BIT: u32 = 1;
+const QUARTER_WAVE_SIGN_BIT: u32 = 2;
 
 const SIN_LUT: [f32; QUARTER_WAVE_LUT_LEN] = [
     0.000_000_000,
@@ -439,6 +450,80 @@ pub fn fast_sin_u32(phase: u32) -> f32 {
     }
 }
 
+/// High-accuracy (`< 2.5e-6` max error) sine lookup from a caller-supplied 257-entry
+/// quarter-wave table (`QUARTER_WAVE_SIN_LUT`) for normalized phase `phase` (`1.0 == 2π`).
+///
+/// Accepts an explicit table reference so bare-metal firmware can place a single `1,028 B`
+/// quarter-wave table in SRAM `.data` and avoid XIP Flash fetches from `FULL_SIN_LUT`.
+#[inline(always)]
+#[must_use]
+pub fn sin_quarter_lut(lut: &[f32; QUARTER_WAVE_LUT_LEN], mut phase: f32) -> f32 {
+    if (phase.to_bits() & F32_ABS_BITS_MASK) >= LUT_SAFE_PHASE_LIMIT_BITS {
+        if !phase.is_finite() {
+            return 0.0;
+        }
+        phase -= crate::fast_math::floor_f32(phase);
+    }
+    let scaled = phase * FULL_WAVE_LUT_SCALE;
+    let (floor_scaled, floor_int) = fast_floorf_with_int(scaled);
+    let idx_full = (floor_int as u32) & (FULL_WAVE_LUT_MASK as u32);
+    let frac = scaled - floor_scaled;
+    let quad = idx_full >> QUARTER_WAVE_QUAD_SHIFT_NORM;
+    let off = (idx_full & QUARTER_WAVE_INDEX_MASK) as usize;
+    let (i0, i1) = if (quad & QUARTER_WAVE_MIRROR_BIT) == 0 {
+        (off, off + 1)
+    } else {
+        (
+            QUARTER_WAVE_LUT_SIZE - off,
+            (QUARTER_WAVE_LUT_SIZE - 1) - off,
+        )
+    };
+    // SAFETY: `off <= 255`, so both `(off, off + 1)` and `(256 - off, 255 - off)` are strictly
+    // inside `0..=256` (`QUARTER_WAVE_LUT_LEN == 257`).
+    let val = unsafe {
+        let y0 = *lut.get_unchecked(i0);
+        let y1 = *lut.get_unchecked(i1);
+        y0 + frac * (y1 - y0)
+    };
+    if (quad & QUARTER_WAVE_SIGN_BIT) != 0 {
+        -val
+    } else {
+        val
+    }
+}
+
+/// Sine lookup from a 32-bit wrapping phase accumulator using a caller-supplied quarter-wave LUT.
+///
+/// Maps `0..=u32::MAX` to `[0, 2π)` with `< 2.5e-6` max error using a 257-entry
+/// [`QUARTER_WAVE_SIN_LUT`] table.
+#[inline(always)]
+#[must_use]
+pub fn sin_u32_quarter_lut(lut: &[f32; QUARTER_WAVE_LUT_LEN], phase: u32) -> f32 {
+    let quad = phase >> QUARTER_WAVE_QUAD_SHIFT_U32;
+    let off = ((phase >> U32_PHASE_INDEX_SHIFT) & QUARTER_WAVE_INDEX_MASK) as usize;
+    let frac = (phase & U32_PHASE_FRAC_MASK) as f32 * U32_PHASE_FRAC_SCALE;
+    let (i0, i1) = if (quad & QUARTER_WAVE_MIRROR_BIT) == 0 {
+        (off, off + 1)
+    } else {
+        (
+            QUARTER_WAVE_LUT_SIZE - off,
+            (QUARTER_WAVE_LUT_SIZE - 1) - off,
+        )
+    };
+    // SAFETY: `off <= 255`, so both `(off, off + 1)` and `(256 - off, 255 - off)` are strictly
+    // inside `0..=256` (`QUARTER_WAVE_LUT_LEN == 257`).
+    let val = unsafe {
+        let y0 = *lut.get_unchecked(i0);
+        let y1 = *lut.get_unchecked(i1);
+        y0 + frac * (y1 - y0)
+    };
+    if (quad & QUARTER_WAVE_SIGN_BIT) != 0 {
+        -val
+    } else {
+        val
+    }
+}
+
 /// High-accuracy branchless cosine lookup directly from a 32-bit wrapping phase accumulator.
 #[inline(always)]
 #[must_use]
@@ -793,6 +878,37 @@ mod tests {
         assert!(fast_cos(FRAC_PI_2).abs() < LUT_TOLERANCE);
         assert!((fast_cos(PI) + 1.0).abs() < LUT_TOLERANCE);
         assert!(fast_cos(TAU) - 1.0 < LUT_TOLERANCE);
+    }
+
+    #[test]
+    fn test_quarter_wave_lut_matches_full_lut_and_libm() {
+        const QUARTER_MATCH_TOL: f32 = 1e-6;
+        const LIBM_TOL: f32 = 5e-6;
+        for step in -2048..=4096 {
+            let ph = step as f32 * (1.0 / 1024.0) + 0.000_37;
+            let got = sin_quarter_lut(&QUARTER_WAVE_SIN_LUT, ph);
+            let full = fast_sin_norm(ph);
+            let exact = libm::sinf(ph * TAU);
+            assert!(
+                (got - full).abs() < QUARTER_MATCH_TOL,
+                "sin_quarter_lut({ph}) = {got} != full {full}"
+            );
+            assert!(
+                (got - exact).abs() < LIBM_TOL,
+                "sin_quarter_lut({ph}) = {got} != libm {exact}"
+            );
+        }
+        for i in 0..4096u32 {
+            let ph = i.wrapping_mul(1_048_576).wrapping_add(123_456);
+            let got = sin_u32_quarter_lut(&QUARTER_WAVE_SIN_LUT, ph);
+            let full = fast_sin_u32(ph);
+            assert!(
+                (got - full).abs() < QUARTER_MATCH_TOL,
+                "sin_u32_quarter_lut({ph:#x}) = {got} != full {full}"
+            );
+        }
+        assert_eq!(sin_quarter_lut(&QUARTER_WAVE_SIN_LUT, f32::NAN), 0.0);
+        assert_eq!(sin_quarter_lut(&QUARTER_WAVE_SIN_LUT, f32::INFINITY), 0.0);
     }
 
     #[test]

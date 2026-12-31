@@ -37,6 +37,8 @@ pub mod bitcrush;
 /// Chorus effect (multi-voice detuned delay).
 pub mod chorus;
 pub mod compact_room;
+/// Zero-alloc embedded synth primitives (`SubBlockAdsr`, `BlepDco`, `CompactTptLadder4`).
+pub mod compact_synth;
 /// Multi-band frequency crossover splitter.
 pub mod crossover;
 /// Delay line primitives.

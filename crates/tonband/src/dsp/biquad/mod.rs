@@ -509,7 +509,7 @@ impl Df2tBiquadState {
 
     /// Optimized in-place batch processing of audio buffers using hardware single-precision state.
     #[cfg(target_os = "none")]
-    #[inline]
+    #[inline(never)]
     pub fn process_buffer_in_place(&mut self, buffer: &mut [f32], coeffs: &BiquadCoeffs) {
         let b0 = coeffs.b0;
         let b1 = coeffs.b1;

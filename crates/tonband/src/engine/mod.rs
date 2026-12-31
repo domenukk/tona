@@ -2,6 +2,7 @@ use alloc::vec::Vec;
 
 pub mod dag_pool;
 pub mod fixed_chain;
+pub mod voice_pool;
 pub use dag_pool::{
     DEADLINE_CHECK_STRIDE, DEFAULT_PARALLEL_DEADLINE_RATIO, DagBuildError, DagSchedule,
     DagTaskNode, MAX_SPIN_ITERATIONS, MIN_PARALLEL_DEADLINE_MICROS, ParallelExecStatus,
@@ -9,6 +10,7 @@ pub use dag_pool::{
 pub use fixed_chain::{
     CpuCyclePeak, DEFAULT_CYCLE_PEAK_HOLD_BLOCKS, FixedChain, FixedChainConfig, SlotMailbox,
 };
+pub use voice_pool::{PoolVoice, VoiceAlloc, VoicePool};
 pub mod types;
 pub use types::*;
 pub mod state;

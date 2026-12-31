@@ -31,6 +31,8 @@ const TAPE_BRAKE_MIN_VEL: f32 = 0.05;
 const TAPE_BRAKE_UNITY_EPS: f32 = 0.998;
 const TAPE_BRAKE_MIN_SEMIS: f32 = -24.0;
 const SEMITONES_PER_OCTAVE: f32 = 12.0;
+const CRUSH_SILENCE_GATE: f32 = 0.0025;
+const CRUSH_ROUND_HALF: f32 = 0.5;
 
 /// Computes the tape-stop pitch offset in semitones (`0.0` at unity speed, smoothly down to `-24.0`).
 #[inline]
@@ -108,6 +110,23 @@ pub struct PerfXyFilter {
     pub x: f32,
 }
 
+/// Lo-Fi bit-depth and sample-rate crusher settings for [`MasterPerfFx`].
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct PerfCrushParams {
+    /// Sample-and-hold decimation period in samples (`>= 1`).
+    pub hold_samples: u8,
+    /// Quantization levels per unit amplitude (e.g. `48.0` for 12-bit, `7.0` for gritty lo-fi).
+    pub levels: f32,
+    /// Precomputed reciprocal `1.0 / levels` to avoid per-sample division.
+    pub inv_levels: f32,
+    /// Post-quantizer one-pole low-pass smoothing coefficient in `(0.0, 1.0]`.
+    pub lp_alpha: f32,
+    /// Wet/dry mix in `0.0..=1.0`.
+    pub wet: f32,
+    /// Pre-quantization makeup gain.
+    pub makeup: f32,
+}
+
 /// Block-rate control snapshot passed to [`MasterPerfFx::process`].
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PerfFxInput {
@@ -116,6 +135,8 @@ pub struct PerfFxInput {
     pub playing: bool,
     pub transport_ticks: u32,
     pub ppq: u32,
+    /// Optional Lo-Fi bit-depth and sample-rate crusher applied before filters and gate.
+    pub crush: Option<PerfCrushParams>,
     /// Bipolar master DJ filter (`-1.0` LP .. `0.0` off .. `+1.0` HP).
     pub dj_filter: f32,
     /// Optional punch-in low-pass cutoff (Hz).
@@ -140,6 +161,7 @@ impl Default for PerfFxInput {
             playing: false,
             transport_ticks: 0,
             ppq: 24,
+            crush: None,
             dj_filter: 0.0,
             low_cut_hz: None,
             high_cut_hz: None,
@@ -186,6 +208,52 @@ fn phaser_channel(
     *fb_state = fbs;
 }
 
+#[cfg_attr(target_os = "none", inline(never))]
+fn crush_channel(
+    buf: &mut [f32],
+    spec: &PerfCrushParams,
+    mut cnt: u8,
+    hold: &mut f32,
+    lp: &mut f32,
+) -> u8 {
+    let hold_period = spec.hold_samples.max(1);
+    let levels = spec.levels;
+    let inv_levels = spec.inv_levels;
+    let alpha = spec.lp_alpha;
+    let one_minus_a = 1.0 - alpha;
+    let wet = spec.wet;
+    let dry = 1.0 - wet;
+    let makeup = spec.makeup;
+    let mut h = *hold;
+    let mut f = *lp;
+    for s in buf.iter_mut() {
+        let x = *s;
+        if cnt == 0 {
+            let c = (x * makeup).clamp(-1.0, 1.0);
+            h = if c > -CRUSH_SILENCE_GATE && c < CRUSH_SILENCE_GATE {
+                0.0
+            } else {
+                let sc = c * levels;
+                let round_bias = if sc >= 0.0 {
+                    CRUSH_ROUND_HALF
+                } else {
+                    -CRUSH_ROUND_HALF
+                };
+                ((sc + round_bias) as i32) as f32 * inv_levels
+            };
+        }
+        cnt = cnt.wrapping_add(1);
+        if cnt >= hold_period {
+            cnt = 0;
+        }
+        f = alpha * h + one_minus_a * f;
+        *s = x * dry + f * wet;
+    }
+    *hold = h;
+    *lp = f;
+    cnt
+}
+
 /// Zero-heap stereo master performance FX processor.
 #[derive(Debug, Clone)]
 pub struct MasterPerfFx {
@@ -208,6 +276,11 @@ pub struct MasterPerfFx {
     ap_r: [f32; PHASER_STAGES],
     fb_l: f32,
     fb_r: f32,
+    crush_hold_l: f32,
+    crush_hold_r: f32,
+    crush_lp_l: f32,
+    crush_lp_r: f32,
+    crush_cnt: u8,
 }
 
 impl Default for MasterPerfFx {
@@ -241,10 +314,15 @@ impl MasterPerfFx {
             ap_r: [0.0; PHASER_STAGES],
             fb_l: 0.0,
             fb_r: 0.0,
+            crush_hold_l: 0.0,
+            crush_hold_r: 0.0,
+            crush_lp_l: 0.0,
+            crush_lp_r: 0.0,
+            crush_cnt: 0,
         }
     }
 
-    /// Resets all filter, phaser, riser, and gate envelopes to their idle state.
+    /// Resets all filter, phaser, riser, crusher, and gate envelopes to their idle state.
     pub fn reset(&mut self, sample_rate: f32) {
         let sr = sample_rate.max(1.0);
         self.lp_l = TptSvfState::ZERO;
@@ -263,6 +341,16 @@ impl MasterPerfFx {
         self.ap_r = [0.0; PHASER_STAGES];
         self.fb_l = 0.0;
         self.fb_r = 0.0;
+        self.reset_crush();
+    }
+
+    #[inline]
+    const fn reset_crush(&mut self) {
+        self.crush_hold_l = 0.0;
+        self.crush_hold_r = 0.0;
+        self.crush_lp_l = 0.0;
+        self.crush_lp_r = 0.0;
+        self.crush_cnt = 0;
     }
 
     #[inline(always)]
@@ -305,6 +393,28 @@ impl MasterPerfFx {
         let frames = l.len().min(r.len());
         if frames == 0 {
             return;
+        }
+        // Run Lo-Fi bit/sample-rate crush before filters and gate so filters sculpt aliases
+        // and gate/cut cleanly silences any held sample.
+        if let Some(ref spec) = input.crush {
+            let start = self.crush_cnt;
+            let next_l = crush_channel(
+                &mut l[..frames],
+                spec,
+                start,
+                &mut self.crush_hold_l,
+                &mut self.crush_lp_l,
+            );
+            self.crush_cnt = crush_channel(
+                &mut r[..frames],
+                spec,
+                start,
+                &mut self.crush_hold_r,
+                &mut self.crush_lp_r,
+            );
+            debug_assert_eq!(next_l, self.crush_cnt);
+        } else if self.crush_cnt != 0 || self.crush_lp_l != 0.0 || self.crush_lp_r != 0.0 {
+            self.reset_crush();
         }
         let fs = input.sample_rate.max(1.0);
         let inv_fs = 1.0 / fs;
@@ -577,5 +687,43 @@ mod tests {
         assert!(l[127].abs() < 0.005, "expected muted tail, got {}", l[127]);
         assert!((tape_brake_semis(1.0)).abs() < 1e-6);
         assert!((tape_brake_semis(0.5) + 12.0).abs() < 0.1);
+    }
+
+    #[test]
+    fn test_perf_fx_crush_quantizes_and_resets_cleanly() {
+        let mut fx = MasterPerfFx::new();
+        fx.reset(48_000.0);
+        let mut l = [0.0f32; 64];
+        let mut r = [0.0f32; 64];
+        for i in 0..64 {
+            let v = (i as f32 / 64.0) * 2.0 - 1.0;
+            l[i] = v;
+            r[i] = -v;
+        }
+        let input = PerfFxInput {
+            crush: Some(PerfCrushParams {
+                hold_samples: 8,
+                levels: 7.0,
+                inv_levels: 1.0 / 7.0,
+                lp_alpha: 1.0,
+                wet: 1.0,
+                makeup: 1.0,
+            }),
+            ..PerfFxInput::default()
+        };
+        fx.process(&mut l, &mut r, input);
+        assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
+        // Sample-and-hold period 8 keeps consecutive samples identical when lp_alpha == 1.0.
+        for j in 1..8 {
+            assert_eq!(l[j], l[0]);
+            assert_eq!(r[j], r[0]);
+        }
+        // Turning crush off clears internal state and leaves signal untouched.
+        let orig = [0.123_f32, -0.456, 0.789, 0.0];
+        let mut cl = orig;
+        let mut cr = orig;
+        fx.process(&mut cl, &mut cr, PerfFxInput::default());
+        assert_eq!(cl, orig);
+        assert_eq!(cr, orig);
     }
 }

@@ -7,7 +7,7 @@ use core::fmt::Debug;
 
 use serde::{Deserialize, Serialize};
 
-use crate::fast_math::{fmod_pos_f32, trig::fast_sin};
+use crate::fast_math::{fmod_pos_f32, trig::fast_sin_norm};
 
 /// LFO periodic waveform shape.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -61,8 +61,16 @@ impl LfoWaveform {
     #[inline]
     #[must_use]
     pub fn sample_at(self, phase: f32, sh_val: f32) -> f32 {
+        self.sample_at_with(phase, sh_val, fast_sin_norm)
+    }
+
+    /// Evaluates `waveform` at normalized phase `phase` in `[0.0, 1.0)` using a caller-supplied
+    /// normalized sine function `sin_norm(0..1)` (allowing SRAM-resident LUTs on bare-metal MCUs).
+    #[inline]
+    #[must_use]
+    pub fn sample_at_with<S: Fn(f32) -> f32>(self, phase: f32, sh_val: f32, sin_norm: S) -> f32 {
         match self {
-            Self::Sine => fast_sin(phase * core::f32::consts::TAU),
+            Self::Sine => sin_norm(phase),
             Self::Triangle => {
                 if phase < 0.5 {
                     4.0 * phase - 1.0
@@ -268,23 +276,40 @@ impl LfoModulator {
 
     /// Resets LFO phase to 0.0 on note-on trigger (and arms [`LfoTrigMode::OneShot`]).
     pub fn retrigger(&mut self) {
+        self.retrigger_with_sin(fast_sin_norm);
+    }
+
+    /// Resets LFO phase to 0.0 using a caller-supplied normalized sine `sin_norm(0..1)`.
+    pub fn retrigger_with_sin<S: Fn(f32) -> f32>(&mut self, sin_norm: S) {
         self.phase = 0.0;
         self.one_shot_done = false;
         self.sample_and_hold_val = self.next_random();
-        self.current_output = self.waveform.sample_at(0.0, self.sample_and_hold_val);
+        self.current_output = self
+            .waveform
+            .sample_at_with(0.0, self.sample_and_hold_val, sin_norm);
     }
 
     /// Resets phase when [`Self::trig_mode`] is [`LfoTrigMode::Sync`].
     pub fn sync_to_bar(&mut self) {
+        self.sync_to_bar_with_sin(fast_sin_norm);
+    }
+
+    /// Resets phase on bar boundaries using a caller-supplied normalized sine `sin_norm(0..1)`.
+    pub fn sync_to_bar_with_sin<S: Fn(f32) -> f32>(&mut self, sin_norm: S) {
         if self.trig_mode == LfoTrigMode::Sync {
-            self.retrigger();
+            self.retrigger_with_sin(sin_norm);
         }
     }
 
     /// Retriggers phase when [`Self::trig_mode`] is [`LfoTrigMode::Note`] or [`LfoTrigMode::OneShot`].
     pub fn on_note_trigger(&mut self) {
+        self.on_note_trigger_with_sin(fast_sin_norm);
+    }
+
+    /// Retriggers phase on note events using a caller-supplied normalized sine `sin_norm(0..1)`.
+    pub fn on_note_trigger_with_sin<S: Fn(f32) -> f32>(&mut self, sin_norm: S) {
         if matches!(self.trig_mode, LfoTrigMode::Note | LfoTrigMode::OneShot) {
-            self.retrigger();
+            self.retrigger_with_sin(sin_norm);
         }
     }
 
@@ -323,6 +348,27 @@ impl LfoModulator {
         numerator: u16,
         denominator: u16,
     ) -> f32 {
+        self.advance_block_f32_with_time_sig_and_sin(
+            block_frames,
+            sample_rate,
+            bpm,
+            numerator,
+            denominator,
+            fast_sin_norm,
+        )
+    }
+
+    /// Pure-`f32` block advance (`0` soft-float, `0` `fmodf`, `0` XIP Flash LUT reads) using a
+    /// caller-supplied normalized sine function `sin_norm(0..1)`.
+    pub fn advance_block_f32_with_time_sig_and_sin<S: Fn(f32) -> f32>(
+        &mut self,
+        block_frames: u16,
+        sample_rate: f32,
+        bpm: f32,
+        numerator: u16,
+        denominator: u16,
+        sin_norm: S,
+    ) -> f32 {
         const SECONDS_PER_MINUTE_F32: f32 = 60.0;
         if self.trig_mode == LfoTrigMode::OneShot && self.one_shot_done {
             self.current_output = 0.0;
@@ -352,15 +398,18 @@ impl LfoModulator {
             self.phase = next;
         }
 
-        self.current_output = self.waveform.sample_at(self.phase, self.sample_and_hold_val);
+        self.current_output =
+            self.waveform
+                .sample_at_with(self.phase, self.sample_and_hold_val, sin_norm);
         self.current_output
     }
 
     fn next_random(&mut self) -> f32 {
+        const INV_U32_MAX: f32 = 1.0 / (u32::MAX as f32);
         self.rng_state ^= self.rng_state << 13;
         self.rng_state ^= self.rng_state >> 7;
         self.rng_state ^= self.rng_state << 17;
-        let normalized = (self.rng_state & 0xFFFF_FFFF) as f32 / 4_294_967_295.0;
+        let normalized = (self.rng_state as u32) as f32 * INV_U32_MAX;
         normalized * 2.0 - 1.0
     }
 }
@@ -389,5 +438,36 @@ mod tests {
 
         assert!(min_val >= -1.0);
         assert!(max_val <= 1.0);
+    }
+
+    #[test]
+    fn test_lfo_custom_quarter_lut_sine_and_sh() {
+        use crate::fast_math::trig::{QUARTER_WAVE_SIN_LUT, sin_quarter_lut};
+
+        let mut a = LfoModulator::new();
+        let mut b = LfoModulator::new();
+        a.waveform = LfoWaveform::Sine;
+        b.waveform = LfoWaveform::Sine;
+        a.sync_rate = SyncSubdivision::Quarter;
+        b.sync_rate = SyncSubdivision::Quarter;
+
+        for _ in 0..32 {
+            let va = a.advance_block_f32_with_time_sig(128, 48_000.0, 120.0, 4, 4);
+            let vb = b.advance_block_f32_with_time_sig_and_sin(128, 48_000.0, 120.0, 4, 4, |p| {
+                sin_quarter_lut(&QUARTER_WAVE_SIN_LUT, p)
+            });
+            assert!((va - vb).abs() < 1e-6, "va={va} vs vb={vb}");
+        }
+
+        let mut sh = LfoModulator::new();
+        sh.waveform = LfoWaveform::SampleAndHold;
+        sh.is_synced = false;
+        sh.free_frequency_hz = 250.0;
+        for _ in 0..16 {
+            let v = sh.advance_block_f32_with_time_sig_and_sin(128, 48_000.0, 120.0, 4, 4, |p| {
+                sin_quarter_lut(&QUARTER_WAVE_SIN_LUT, p)
+            });
+            assert!((-1.0..=1.0).contains(&v), "S&H out of range: {v}");
+        }
     }
 }

@@ -38,11 +38,20 @@ pub use crate::{
             CompactPlateParams, CompactPlateQuality, CompactPlateReverb, CompactPlateTank,
             CompactRoomBuffers,
         },
+        compact_synth::{
+            AdsrMulCoeffs, AdsrStage, AdsrStepCoeffs, BlepDco, BlepDcoBlock, BlepDcoMix,
+            CompactTptLadder4, LadderBlockRamp, SubBlockAdsr,
+        },
         filter::{TptSvfCoeffs, TptSvfOutputs, TptSvfState},
-        perf_fx::{MasterPerfFx, PerfFxInput, PerfGateMode, PerfRiserInput, PerfXyFilter},
+        perf_fx::{
+            MasterPerfFx, PerfCrushParams, PerfFxInput, PerfGateMode, PerfRiserInput, PerfXyFilter,
+        },
     },
     embedded_graph::{EmbeddedParameterDescriptor, EmbeddedPortDescriptor},
-    engine::fixed_chain::{CpuCyclePeak, FixedChain, FixedChainConfig, SlotMailbox},
+    engine::{
+        fixed_chain::{CpuCyclePeak, FixedChain, FixedChainConfig, SlotMailbox},
+        voice_pool::{PoolVoice, VoiceAlloc, VoicePool},
+    },
     graph::{ParameterDefinition, PortType},
     modules::{
         ModuleRegistry,
