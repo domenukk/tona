@@ -111,6 +111,9 @@ pub fn cubic_sat_adaa(x: f32, prev: &mut f32) -> f32 {
     }
 }
 
+const LAGRANGE_HALF: f32 = 0.5;
+const LAGRANGE_INV_SIX: f32 = 1.0 / 6.0;
+
 /// 4-point, 3rd-order Hermite interpolation.
 /// y0, y1, y2, y3 are samples at indices -1, 0, 1, 2. x is fraction in [0, 1).
 #[inline]
@@ -121,6 +124,23 @@ pub fn hermite_interp(y0: f32, y1: f32, y2: f32, y3: f32, x: f32) -> f32 {
     let c2 = y0 - 2.5 * y1 + 2.0 * y2 - 0.5 * y3;
     let c3 = 0.5 * (y3 - y0) + 1.5 * (y1 - y2);
     ((c3 * x + c2) * x + c1) * x + c0
+}
+
+/// 4-point, 3rd-order Lagrange polynomial interpolation.
+///
+/// `y0`, `y1`, `y2`, and `y3` are samples at indices `-1`, `0`, `1`, and `2`, and `t` is the
+/// fractional offset past `y1` in `[0, 1)`.
+#[inline(always)]
+#[must_use]
+pub fn lagrange4_interp(y0: f32, y1: f32, y2: f32, y3: f32, t: f32) -> f32 {
+    let tm1 = t - 1.0;
+    let tm2 = t - 2.0;
+    let tp1 = t + 1.0;
+    let c0 = -t * tm1 * tm2 * LAGRANGE_INV_SIX;
+    let c1 = tp1 * tm1 * tm2 * LAGRANGE_HALF;
+    let c2 = -tp1 * t * tm2 * LAGRANGE_HALF;
+    let c3 = tp1 * t * tm1 * LAGRANGE_INV_SIX;
+    c0 * y0 + c1 * y1 + c2 * y2 + c3 * y3
 }
 
 /// Number of Newton-Raphson iterations for Bezier `t→x` root finding.
@@ -289,6 +309,20 @@ mod tests {
             (mid - 1.5).abs() < 0.01,
             "Hermite midpoint of linear ramp should be ~1.5, got {mid}"
         );
+    }
+
+    #[test]
+    fn test_lagrange4_interp_exact_on_cubic() {
+        let poly = |x: f32| 0.5 * x * x * x - 0.3 * x * x + 1.2 * x - 0.4;
+        let (y0, y1, y2, y3) = (poly(-1.0), poly(0.0), poly(1.0), poly(2.0));
+        for &t in &[0.0_f32, 0.25, 0.5, 0.75, 1.0] {
+            let got = lagrange4_interp(y0, y1, y2, y3, t);
+            let want = poly(t);
+            assert!(
+                (got - want).abs() < 1e-6,
+                "lagrange4({t}): got {got}, want {want}"
+            );
+        }
     }
 
     #[test]

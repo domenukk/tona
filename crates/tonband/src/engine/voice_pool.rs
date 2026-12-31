@@ -19,6 +19,114 @@ pub trait PoolVoice {
     fn age(&self) -> u32;
 }
 
+/// Entry stored inside a fixed-capacity monophonic last-note-priority [`NoteStack`].
+pub trait StackNote: Copy {
+    /// Returns the MIDI note number identifying this entry.
+    fn note(self) -> u8;
+}
+
+impl StackNote for u8 {
+    #[inline]
+    fn note(self) -> u8 {
+        self
+    }
+}
+
+/// MIDI note paired with velocity for monophonic held-note stacks.
+#[derive(Debug, Clone, Copy, Default, PartialEq)]
+pub struct HeldNote {
+    pub note: u8,
+    pub velocity: f32,
+}
+
+impl StackNote for HeldNote {
+    #[inline]
+    fn note(self) -> u8 {
+        self.note
+    }
+}
+
+/// Fixed-capacity `no_std` last-note-priority stack for monophonic and legato synths.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NoteStack<T: StackNote, const N: usize> {
+    items: [T; N],
+    len: usize,
+}
+
+impl<T: StackNote, const N: usize> NoteStack<T, N> {
+    /// Creates an empty stack backed by `fill` sentinel values.
+    #[inline]
+    #[must_use]
+    pub const fn new(fill: T) -> Self {
+        Self {
+            items: [fill; N],
+            len: 0,
+        }
+    }
+
+    /// Number of currently held notes in the stack.
+    #[inline]
+    #[must_use]
+    pub const fn len(&self) -> usize {
+        self.len
+    }
+
+    /// Returns `true` when no notes are held.
+    #[inline]
+    #[must_use]
+    pub const fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
+    /// Returns the most recently pressed held note, if any.
+    #[inline]
+    #[must_use]
+    pub const fn top(&self) -> Option<T> {
+        if self.len == 0 {
+            None
+        } else {
+            Some(self.items[self.len - 1])
+        }
+    }
+
+    /// Clears all held notes from the stack.
+    #[inline]
+    pub const fn clear(&mut self) {
+        self.len = 0;
+    }
+
+    /// Removes `note` if present while preserving press order of remaining notes.
+    #[inline]
+    pub fn remove(&mut self, note: u8) -> bool {
+        let mut i = 0;
+        while i < self.len {
+            if self.items[i].note() == note {
+                self.items.copy_within(i + 1..self.len, i);
+                self.len -= 1;
+                return true;
+            }
+            i += 1;
+        }
+        false
+    }
+
+    /// Pushes `entry` to the top of the stack (moving any existing duplicate to the top
+    /// and evicting the oldest entry if the stack is full).
+    #[inline]
+    pub fn push(&mut self, entry: T) {
+        if N == 0 {
+            return;
+        }
+        let _removed = self.remove(entry.note());
+        if self.len == N {
+            self.items.copy_within(1..N, 0);
+            self.len -= 1;
+        }
+        self.items[self.len] = entry;
+        self.len += 1;
+    }
+}
+
 /// Allocation result returned by [`VoicePool::alloc_slot`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct VoiceAlloc {
@@ -58,6 +166,25 @@ impl<V, const N: usize> VoicePool<V, N> {
             let vp = core::ptr::addr_of_mut!((*dst).voices).cast::<V>();
             for i in 0..N {
                 vp.add(i).write(make_voice(i));
+            }
+            core::ptr::addr_of_mut!((*dst).age_counter).write(0);
+        }
+    }
+
+    /// Zero-initializes a [`VoicePool`] directly at `dst` and runs `init_voice` on each slot
+    /// without staging `[V; N]` on the stack (ideal for large voice buffers on MCUs).
+    ///
+    /// # Safety
+    /// `dst` must point to valid, writable, properly aligned memory for `Self`, and an all-zero
+    /// bit pattern must be valid for `V` prior to `init_voice` running.
+    #[inline]
+    pub unsafe fn init_in_place_zeroed(dst: *mut Self, mut init_voice: impl FnMut(usize, &mut V)) {
+        // SAFETY: Caller guarantees `dst` is valid writable storage and all-zero is valid for `V`.
+        unsafe {
+            let vp = core::ptr::addr_of_mut!((*dst).voices).cast::<V>();
+            core::ptr::write_bytes(vp, 0, N);
+            for i in 0..N {
+                init_voice(i, &mut *vp.add(i));
             }
             core::ptr::addr_of_mut!((*dst).age_counter).write(0);
         }
@@ -170,12 +297,20 @@ impl<V: PoolVoice, const N: usize> VoicePool<V, N> {
     #[inline]
     #[must_use]
     pub fn pick_shed_index(&self) -> Option<usize> {
+        self.pick_victim_excluding(None)
+    }
+
+    /// Selects the oldest active voice (preferring releasing over gated), optionally skipping
+    /// `exclude` (such as a slot currently being allocated).
+    #[inline]
+    #[must_use]
+    pub fn pick_victim_excluding(&self, exclude: Option<usize>) -> Option<usize> {
         let mut rel_idx: Option<usize> = None;
         let mut rel_age = u32::MAX;
         let mut act_idx: Option<usize> = None;
         let mut act_age = u32::MAX;
         for (i, v) in self.voices.iter().enumerate() {
-            if !v.is_active() {
+            if exclude == Some(i) || !v.is_active() {
                 continue;
             }
             let v_age = v.age();
@@ -189,6 +324,37 @@ impl<V: PoolVoice, const N: usize> VoicePool<V, N> {
             }
         }
         rel_idx.or(act_idx)
+    }
+
+    /// Silences oldest active voices other than `keep_index` until `used_cost + want_cost <= budget`
+    /// or fewer than `min_others` other active voices remain.
+    #[inline]
+    pub fn evict_for_budget(
+        &mut self,
+        keep_index: usize,
+        want_cost: u32,
+        budget: u32,
+        min_others: usize,
+        mut cost_of: impl FnMut(&V) -> u32,
+        mut silence: impl FnMut(&mut V),
+    ) {
+        loop {
+            let mut used = 0u32;
+            let mut others = 0usize;
+            for (i, v) in self.voices.iter().enumerate() {
+                if i != keep_index && v.is_active() {
+                    used = used.saturating_add(cost_of(v));
+                    others += 1;
+                }
+            }
+            if used.saturating_add(want_cost) <= budget || others < min_others {
+                break;
+            }
+            let Some(victim) = self.pick_victim_excluding(Some(keep_index)) else {
+                break;
+            };
+            silence(&mut self.voices[victim]);
+        }
     }
 }
 
@@ -271,5 +437,64 @@ mod tests {
             assert_eq!(pool.voices()[3].note, 63);
             assert!(!pool.any_active());
         }
+    }
+
+    #[test]
+    fn note_stack_preserves_last_note_priority_and_budget_eviction() {
+        let mut stack = NoteStack::<HeldNote, 3>::new(HeldNote::default());
+        assert!(stack.is_empty());
+        stack.push(HeldNote {
+            note: 60,
+            velocity: 0.7,
+        });
+        stack.push(HeldNote {
+            note: 64,
+            velocity: 0.8,
+        });
+        stack.push(HeldNote {
+            note: 67,
+            velocity: 0.9,
+        });
+        stack.push(HeldNote {
+            note: 72,
+            velocity: 1.0,
+        });
+        assert_eq!(stack.len(), 3);
+        assert_eq!(stack.top().map(StackNote::note), Some(72));
+        assert!(stack.remove(72));
+        assert_eq!(stack.top().map(StackNote::note), Some(67));
+        // Duplicate push promotes note 64 above 67 without growing length.
+        stack.push(HeldNote {
+            note: 64,
+            velocity: 0.5,
+        });
+        assert_eq!(stack.len(), 2);
+        assert_eq!(stack.top().map(StackNote::note), Some(64));
+
+        let mut pool = VoicePool::new([StubVoice::default(); 4]);
+        for i in 0..3 {
+            let a = pool.alloc_slot(60 + i as u8, 4);
+            pool.voices_mut()[a.index] = StubVoice {
+                active: true,
+                gated: i != 1,
+                note: 60 + i as u8,
+                age: a.age,
+            };
+        }
+        // Budget 300 with 100 cost/voice and want=100 must evict releasing voice 1 first,
+        // leaving voices 0 and 2 (200 + 100 <= 300).
+        pool.evict_for_budget(
+            3,
+            100,
+            300,
+            1,
+            |_| 100,
+            |v| {
+                v.active = false;
+                v.gated = false;
+            },
+        );
+        assert!(!pool.voices()[1].active);
+        assert!(pool.voices()[0].active && pool.voices()[2].active);
     }
 }

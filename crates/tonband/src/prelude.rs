@@ -40,7 +40,8 @@ pub use crate::{
         },
         compact_synth::{
             AdsrMulCoeffs, AdsrStage, AdsrStepCoeffs, BlepDco, BlepDcoBlock, BlepDcoMix,
-            CompactTptLadder4, LadderBlockRamp, SubBlockAdsr,
+            CompactTptLadder4, LadderBlockRamp, ResonatorBandSpec, ResonatorBankMix,
+            ResonatorCoeffs, SavContact, StereoResonatorBank, SubBlockAdsr, TwoPoleResonator,
         },
         filter::{TptSvfCoeffs, TptSvfOutputs, TptSvfState},
         perf_fx::{
@@ -50,7 +51,7 @@ pub use crate::{
     embedded_graph::{EmbeddedParameterDescriptor, EmbeddedPortDescriptor},
     engine::{
         fixed_chain::{CpuCyclePeak, FixedChain, FixedChainConfig, SlotMailbox},
-        voice_pool::{PoolVoice, VoiceAlloc, VoicePool},
+        voice_pool::{HeldNote, NoteStack, PoolVoice, StackNote, VoiceAlloc, VoicePool},
     },
     graph::{ParameterDefinition, PortType},
     modules::{
