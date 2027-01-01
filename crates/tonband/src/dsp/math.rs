@@ -65,12 +65,14 @@ const CUBIC_SAT_ADAA_EPS: f32 = 1.0e-4;
 const CUBIC_SAT_ADAA_HALF: f32 = 0.5;
 const CUBIC_SAT_ADAA_QUARTER_COEFF: f32 = 0.25 * CUBIC_SAT_COEFF;
 
-/// Branchless smooth cubic soft clipper: unit slope at `0`, reaches exact `±1.0` at `±1.5`,
-/// zero divisions (compiles to `vminnm`/`vmaxnm` on ARM `FPv5` and `minss`/`maxss` on x86).
+/// Branchless smooth cubic soft clipper: unit slope at `0`, reaches exact `±1.0` at `±1.5`.
+///
+/// Zero divisions: it clamps with `vmaxnm`/`vminnm` on ARM `FPv5` (see
+/// [`crate::fast_math::clamp_f32`]); a NaN input saturates to `-1.0`.
 #[inline(always)]
 #[must_use]
 pub fn cubic_sat(x: f32) -> f32 {
-    let c = x.clamp(-CUBIC_SAT_KNEE, CUBIC_SAT_KNEE);
+    let c = crate::fast_math::clamp_f32(x, -CUBIC_SAT_KNEE, CUBIC_SAT_KNEE);
     c - CUBIC_SAT_COEFF * c * c * c
 }
 

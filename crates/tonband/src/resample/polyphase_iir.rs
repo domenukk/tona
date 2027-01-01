@@ -146,16 +146,85 @@ fn step_allpass_branch_4_sanitized(x: f32, coeffs: &[f32; 4], states: &mut [f32;
     step_allpass_4_fast(x, coeffs, states)
 }
 
-/// Steps `N` cascaded first-order allpass sections in registers.
+/// Steps one first-order allpass section `y = a * x + s`, `s' = x - a * y`.
 #[inline(always)]
-fn step_allpass_n<const N: usize>(mut x: f32, coeffs: &[f32; N], states: &mut [f32; N]) -> f32 {
-    for i in 0..N {
-        let a = coeffs[i];
-        let y = a * x + states[i];
-        states[i] = x - a * y;
-        x = y;
+fn step_allpass(x: f32, a: f32, state: &mut f32) -> f32 {
+    let y = a * x + *state;
+    *state = x - a * y;
+    y
+}
+
+/// Steps `N` cascaded first-order allpass sections in registers.
+///
+/// The shipped section counts (`N = 2, 3, 4`) are written out: size-optimized MCU builds
+/// (`opt-level = "z"`) never unroll the generic loop, which keeps the coefficient and state
+/// arrays on the stack and reloads them for every section of every sample.
+#[inline(always)]
+fn step_allpass_n<const N: usize>(x: f32, coeffs: &[f32; N], states: &mut [f32; N]) -> f32 {
+    match (coeffs.as_slice(), states.as_mut_slice()) {
+        ([a0, a1], [s0, s1]) => step_allpass(step_allpass(x, *a0, s0), *a1, s1),
+        ([a0, a1, a2], [s0, s1, s2]) => {
+            step_allpass(step_allpass(step_allpass(x, *a0, s0), *a1, s1), *a2, s2)
+        }
+        ([a0, a1, a2, a3], [s0, s1, s2, s3]) => step_allpass(
+            step_allpass(step_allpass(step_allpass(x, *a0, s0), *a1, s1), *a2, s2),
+            *a3,
+            s3,
+        ),
+        (coeffs, states) => coeffs
+            .iter()
+            .zip(states.iter_mut())
+            .fold(x, |x, (&a, state)| step_allpass(x, a, state)),
     }
-    x
+}
+
+/// Steps one section of two independent cascades (see [`step_allpass`]), the two interleaved.
+#[inline(always)]
+fn step_allpass_pair(
+    (x0, a0, state0): (f32, f32, &mut f32),
+    (x1, a1, state1): (f32, f32, &mut f32),
+) -> (f32, f32) {
+    let y0 = a0 * x0 + *state0;
+    let y1 = a1 * x1 + *state1;
+    *state0 = x0 - a0 * y0;
+    *state1 = x1 - a1 * y1;
+    (y0, y1)
+}
+
+/// Steps two independent `N`-section cascades (the two branches of a half-band filter) a
+/// section at a time, so an in-order FPU overlaps one's dependency chain with the other's.
+/// Each cascade computes exactly what [`step_allpass_n`] does.
+#[inline(always)]
+fn step_allpass_n2<const N: usize>(
+    (x0, coeffs0, states0): (f32, &[f32; N], &mut [f32; N]),
+    (x1, coeffs1, states1): (f32, &[f32; N], &mut [f32; N]),
+) -> (f32, f32) {
+    match (
+        coeffs0.as_slice(),
+        states0.as_mut_slice(),
+        coeffs1.as_slice(),
+        states1.as_mut_slice(),
+    ) {
+        ([a0, a1], [s0, s1], [b0, b1], [t0, t1]) => {
+            let (x0, x1) = step_allpass_pair((x0, *a0, s0), (x1, *b0, t0));
+            step_allpass_pair((x0, *a1, s1), (x1, *b1, t1))
+        }
+        ([a0, a1, a2], [s0, s1, s2], [b0, b1, b2], [t0, t1, t2]) => {
+            let (x0, x1) = step_allpass_pair((x0, *a0, s0), (x1, *b0, t0));
+            let (x0, x1) = step_allpass_pair((x0, *a1, s1), (x1, *b1, t1));
+            step_allpass_pair((x0, *a2, s2), (x1, *b2, t2))
+        }
+        ([a0, a1, a2, a3], [s0, s1, s2, s3], [b0, b1, b2, b3], [t0, t1, t2, t3]) => {
+            let (x0, x1) = step_allpass_pair((x0, *a0, s0), (x1, *b0, t0));
+            let (x0, x1) = step_allpass_pair((x0, *a1, s1), (x1, *b1, t1));
+            let (x0, x1) = step_allpass_pair((x0, *a2, s2), (x1, *b2, t2));
+            step_allpass_pair((x0, *a3, s3), (x1, *b3, t3))
+        }
+        _ => (
+            step_allpass_n(x0, coeffs0, states0),
+            step_allpass_n(x1, coeffs1, states1),
+        ),
+    }
 }
 
 #[cfg(not(any(target_os = "none", feature = "mcu-lite")))]
@@ -215,12 +284,37 @@ impl<const N: usize> HalfBandUpsampler<N> {
     /// `.ram_text` loop rather than duplicating the allpass cascade per call site.
     #[cfg_attr(target_os = "none", inline(never))]
     #[cfg_attr(not(target_os = "none"), inline)]
+    #[cfg_attr(tonband_optimize_attr, optimize(speed))]
     pub fn process_block(&mut self, input: &[f32], out: &mut [f32]) {
         let (a0, a1) = (self.a0, self.a1);
         let (mut s0, mut s1) = (self.s0, self.s1);
         for (&x, pair) in input.iter().zip(out.as_chunks_mut::<2>().0.iter_mut()) {
-            pair[0] = step_allpass_n(x, &a0, &mut s0);
-            pair[1] = step_allpass_n(x, &a1, &mut s1);
+            (pair[0], pair[1]) = step_allpass_n2((x, &a0, &mut s0), (x, &a1, &mut s1));
+        }
+        #[cfg(not(any(target_os = "none", feature = "mcu-lite")))]
+        {
+            flush_allpass_states_n(&mut s0);
+            flush_allpass_states_n(&mut s1);
+        }
+        self.s0 = s0;
+        self.s1 = s1;
+    }
+
+    /// Upsamples `input` like [`Self::process_block`], handing each output pair of `out`
+    /// (`2 * input.len()` samples) with its `(even, odd)` samples to `emit` instead of storing
+    /// them, so a consumer (e.g. a wet mix into the destination) needs no scratch buffer.
+    #[inline(always)]
+    pub fn process_block_into_pairs<F: FnMut(&mut [f32; 2], f32, f32)>(
+        &mut self,
+        input: &[f32],
+        out: &mut [f32],
+        mut emit: F,
+    ) {
+        let (a0, a1) = (self.a0, self.a1);
+        let (mut s0, mut s1) = (self.s0, self.s1);
+        for (&x, pair) in input.iter().zip(out.as_chunks_mut::<2>().0.iter_mut()) {
+            let (even, odd) = step_allpass_n2((x, &a0, &mut s0), (x, &a1, &mut s1));
+            emit(pair, even, odd);
         }
         #[cfg(not(any(target_os = "none", feature = "mcu-lite")))]
         {
@@ -290,13 +384,14 @@ impl<const N: usize> HalfBandDownsampler<N> {
     /// `.ram_text` loop rather than duplicating the allpass cascade per call site.
     #[cfg_attr(target_os = "none", inline(never))]
     #[cfg_attr(not(target_os = "none"), inline)]
+    #[cfg_attr(tonband_optimize_attr, optimize(speed))]
     pub fn process_scaled_block(&mut self, input: &[f32], scale: f32, out: &mut [f32]) {
         let (a0, a1) = (self.a0, self.a1);
         let (mut s0, mut s1) = (self.s0, self.s1);
         let half_scale = 0.5 * scale;
         for (pair, dst) in input.as_chunks::<2>().0.iter().zip(out.iter_mut()) {
-            *dst = half_scale
-                * (step_allpass_n(pair[1], &a0, &mut s0) + step_allpass_n(pair[0], &a1, &mut s1));
+            let (odd, even) = step_allpass_n2((pair[1], &a0, &mut s0), (pair[0], &a1, &mut s1));
+            *dst = half_scale * (odd + even);
         }
         #[cfg(not(any(target_os = "none", feature = "mcu-lite")))]
         {
@@ -871,6 +966,67 @@ pub fn process_stereo_planar_fused_in_place(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Deterministic full-scale test input (xorshift32).
+    fn noise(n: usize, mut seed: u32) -> Vec<f32> {
+        (0..n)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                (seed as i32) as f32 * (1.0 / 2_147_483_648.0)
+            })
+            .collect()
+    }
+
+    /// The interleaved block loops (`process_block`, `process_block_into_pairs`,
+    /// `process_scaled_block`) give, bit for bit, what the one-cascade-at-a-time per-sample
+    /// steps give, for every shipped section count and across block boundaries.
+    fn check_block_paths<const N: usize>(a0: [f32; N], a1: [f32; N]) {
+        const SCALE: f32 = 0.5;
+        let x = noise(301, 0x1234_5678 ^ N as u32);
+        let (mut up_ref, mut up_blk, mut up_fused) = (
+            HalfBandUpsampler::new(a0, a1),
+            HalfBandUpsampler::new(a0, a1),
+            HalfBandUpsampler::new(a0, a1),
+        );
+        let (mut dn_ref, mut dn_blk) =
+            (HalfBandDownsampler::new(a0, a1), HalfBandDownsampler::new(a0, a1));
+        for chunk in x.chunks(37) {
+            let mut want = vec![0.0f32; 2 * chunk.len()];
+            for (&v, pair) in chunk.iter().zip(want.as_chunks_mut::<2>().0.iter_mut()) {
+                (pair[0], pair[1]) = up_ref.process(v);
+            }
+            let mut got = vec![0.0f32; 2 * chunk.len()];
+            up_blk.process_block(chunk, &mut got);
+            let mut fused = vec![0.0f32; 2 * chunk.len()];
+            up_fused.process_block_into_pairs(chunk, &mut fused, |d, even, odd| {
+                d[0] = even;
+                d[1] = odd;
+            });
+            let bits = |v: &[f32]| v.iter().map(|s| s.to_bits()).collect::<Vec<_>>();
+            assert_eq!(bits(&got), bits(&want), "up N={N}");
+            assert_eq!(bits(&fused), bits(&want), "fused up N={N}");
+
+            let down_want: Vec<u32> = want
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .map(|p| dn_ref.process_scaled(p[0], p[1], SCALE).to_bits())
+                .collect();
+            let mut down = vec![0.0f32; chunk.len()];
+            dn_blk.process_scaled_block(&want, SCALE, &mut down);
+            assert_eq!(bits(&down), down_want, "down N={N}");
+        }
+    }
+
+    #[test]
+    fn test_half_band_block_paths_match_per_sample_steps() {
+        check_block_paths(HIIR_OUTER_STAGE_COEFFS_A0, HIIR_OUTER_STAGE_COEFFS_A1);
+        check_block_paths(HIIR_2X_STAGE_COEFFS_A0, HIIR_2X_STAGE_COEFFS_A1);
+        check_block_paths(HIIR_2X_CAUER4_COEFFS_A0, HIIR_2X_CAUER4_COEFFS_A1);
+        check_block_paths([0.1, 0.3, 0.5, 0.7, 0.9], [0.2, 0.4, 0.6, 0.8, 0.95]);
+    }
 
     #[test]
     fn test_cauer_coefficients_match_constants() {

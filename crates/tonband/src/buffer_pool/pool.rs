@@ -675,6 +675,30 @@ impl AudioBufferPool {
         left: &[f32],
         right: &[f32],
     ) -> crate::graph::AudioBuffer {
+        self.stereo_from_planar(left, right, |x| x)
+    }
+
+    /// [`get_stereo_audio_buffer_from_planar`](Self::get_stereo_audio_buffer_from_planar) with
+    /// every sample times `gain`: a bus's first contribution written once, rather than a zeroed
+    /// buffer read back and added to (the same samples, but that `-0.0` stays `-0.0`).
+    #[inline]
+    pub fn get_stereo_audio_buffer_from_planar_scaled(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        gain: f32,
+    ) -> crate::graph::AudioBuffer {
+        self.stereo_from_planar(left, right, |x| gain * x)
+    }
+
+    /// The planar getters' body: `map` of each sample, interleaved into a popped buffer.
+    #[inline(always)]
+    fn stereo_from_planar(
+        &mut self,
+        left: &[f32],
+        right: &[f32],
+        map: impl Fn(f32) -> f32,
+    ) -> crate::graph::AudioBuffer {
         const STEREO_CHANNELS: usize = 2;
         let frames = left.len().min(right.len());
         let requested = frames.saturating_mul(STEREO_CHANNELS);
@@ -707,8 +731,8 @@ impl AudioBufferPool {
             .iter_mut()
             .zip(left[..clamped_frames].iter().zip(&right[..clamped_frames]))
         {
-            pair[0].write(sample_l);
-            pair[1].write(sample_r);
+            pair[0].write(map(sample_l));
+            pair[1].write(map(sample_r));
         }
         // SAFETY: `spare` is `requested_samples <= vec.capacity()` long, `vec` was cleared
         // above, and every element of `spare` (two per chunk) was written once in the loop.

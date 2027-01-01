@@ -841,4 +841,28 @@ mod tests {
         assert_eq!(out.as_raw()[0], 0.5);
         assert_eq!(out.as_raw()[15], -0.5);
     }
+
+    /// A bus's first contribution: interleaved `gain * sample` straight into a fresh buffer,
+    /// the same values the zeroed buffer plus `+= gain * sample` gives (but `-0.0`), and as
+    /// many frames as the shorter side.
+    #[test]
+    fn planar_scaled_interleaves_the_gained_samples() {
+        const GAIN: f32 = 0.37;
+        let _guard = TEST_MUTEX.lock();
+        let mut pool = AudioBufferPool::empty_compact();
+        let left = [0.25f32, -0.5, 1.0];
+        let right = [0.75f32, -1.0];
+        let b = pool.get_stereo_audio_buffer_from_planar_scaled(&left, &right, GAIN);
+        assert!(!b.silent);
+        assert_eq!(b.channels, 2);
+        let mut want = pool.get_audio_buffer(2, 2);
+        for (pair, (&l, &r)) in want.as_raw_mut().as_chunks_mut::<2>().0.iter_mut().zip(left.iter().zip(&right)) {
+            pair[0] += GAIN * l;
+            pair[1] += GAIN * r;
+        }
+        assert_eq!(b.as_raw(), want.as_raw());
+        pool.return_audio_buffer(b);
+        pool.return_audio_buffer(want);
+        assert_eq!(pool.in_flight_count(), 0);
+    }
 }
