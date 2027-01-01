@@ -121,6 +121,99 @@ pub fn sqrt_f32(x: f32) -> f32 {
     }
 }
 
+/// `x.max(lo).min(hi)` as `vmaxnm.f32` + `vminnm.f32` on `FPv5` cores.
+///
+/// On `ARMv8-M` Mainline (Cortex-M33/M55) LLVM expands `f32::clamp`/`max`/`min` into `vcmp` +
+/// `vmrs` + `vsel` chains that stall the FPU pipeline on every call.
+///
+/// Equal to `x.clamp(lo, hi)` for every non-NaN `x` and `lo <= hi` (up to the sign of a zero `x` held
+/// against a zero bound); a NaN `x` returns `lo` instead of propagating, and it never panics.
+#[cfg(tonband_fpv5)]
+#[inline(always)]
+#[must_use]
+pub fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    let r: f32;
+    // SAFETY: `vmaxnm.f32`/`vminnm.f32` are pure register-to-register `FPv5` instructions.
+    unsafe {
+        core::arch::asm!(
+            "vmaxnm.f32 {r}, {x}, {lo}",
+            "vminnm.f32 {r}, {r}, {hi}",
+            r = out(sreg) r,
+            x = in(sreg) x,
+            lo = in(sreg) lo,
+            hi = in(sreg) hi,
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+/// `x.max(lo).min(hi)`: one `vmaxnm.f32` + `vminnm.f32` pair on `FPv5` cores (where LLVM would
+/// otherwise emit `vcmp` + `vmrs` + `vsel` chains).
+///
+/// Equal to `x.clamp(lo, hi)` for every non-NaN `x` and `lo <= hi` (up to the sign of a zero `x` held
+/// against a zero bound); a NaN `x` returns `lo` instead of propagating, and it never panics.
+#[cfg(not(tonband_fpv5))]
+#[inline(always)]
+#[must_use]
+pub const fn clamp_f32(x: f32, lo: f32, hi: f32) -> f32 {
+    x.max(lo).min(hi)
+}
+
+/// `a.max(b)` as one `vmaxnm.f32` on `FPv5` cores (see [`clamp_f32`]); a NaN operand returns the other.
+#[cfg(tonband_fpv5)]
+#[inline(always)]
+#[must_use]
+pub fn max_f32(a: f32, b: f32) -> f32 {
+    let r: f32;
+    // SAFETY: `vmaxnm.f32` is a pure register-to-register `FPv5` instruction.
+    unsafe {
+        core::arch::asm!(
+            "vmaxnm.f32 {r}, {a}, {b}",
+            r = lateout(sreg) r,
+            a = in(sreg) a,
+            b = in(sreg) b,
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+/// `a.max(b)` (one `vmaxnm.f32` on `FPv5` cores, see [`clamp_f32`]); a NaN operand returns the other.
+#[cfg(not(tonband_fpv5))]
+#[inline(always)]
+#[must_use]
+pub const fn max_f32(a: f32, b: f32) -> f32 {
+    a.max(b)
+}
+
+/// `a.min(b)` as one `vminnm.f32` on `FPv5` cores (see [`clamp_f32`]); a NaN operand returns the other.
+#[cfg(tonband_fpv5)]
+#[inline(always)]
+#[must_use]
+pub fn min_f32(a: f32, b: f32) -> f32 {
+    let r: f32;
+    // SAFETY: `vminnm.f32` is a pure register-to-register `FPv5` instruction.
+    unsafe {
+        core::arch::asm!(
+            "vminnm.f32 {r}, {a}, {b}",
+            r = lateout(sreg) r,
+            a = in(sreg) a,
+            b = in(sreg) b,
+            options(pure, nomem, nostack),
+        );
+    }
+    r
+}
+
+/// `a.min(b)` (one `vminnm.f32` on `FPv5` cores, see [`clamp_f32`]); a NaN operand returns the other.
+#[cfg(not(tonband_fpv5))]
+#[inline(always)]
+#[must_use]
+pub const fn min_f32(a: f32, b: f32) -> f32 {
+    a.min(b)
+}
+
 /// Fast pure-`f32` remainder `x mod y` for bounded non-negative `x` and positive `y`.
 ///
 /// Uses hardware `vcvt.u32.f32` for `0 <= x / y < 2^24`, avoiding `libm::fmodf` and

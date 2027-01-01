@@ -31,10 +31,83 @@ const DEFAULT_DELAY_GLIDE: f32 = 0.0005;
 pub const DEFAULT_COMPACT_DELAY_LEN: usize = 36_000;
 
 /// Quantizes a float sample through smooth [`cubic_sat`] into signed 16-bit delay storage.
+///
+/// [`cubic_sat`] bounds its output to `±1.0` (a NaN input saturates too), so the scaled value
+/// truncates to within `±32_767`, where the `i32` conversion (a single saturating `vcvt` on ARM)
+/// then the narrowing to `i16` gives the same sample a saturating `as i16` would, without its
+/// clamp and NaN test.
 #[inline(always)]
 #[must_use]
 fn to_i16_sat(x: f32) -> i16 {
-    (cubic_sat(x) * I16_FULL_SCALE) as i16
+    (cubic_sat(x) * I16_FULL_SCALE) as i32 as i16
+}
+
+/// Block-constant echo parameters for [`steady_echo_run`].
+#[derive(Clone, Copy)]
+struct EchoStep {
+    frac: f32,
+    one_m_dmp: f32,
+    fb: f32,
+    pp: f32,
+    one_m_pp: f32,
+}
+
+/// Disjoint read / write windows of both delay lines for [`steady_echo_run`]: `rd_*` holds
+/// `n + 1` samples (the interpolation pairs), `wr_*` the `n` samples written.
+struct EchoWindows<'a> {
+    rd_l: &'a [i16],
+    rd_r: &'a [i16],
+    wr_l: &'a mut [i16],
+    wr_r: &'a mut [i16],
+}
+
+/// The steady (non-gliding), non-wrapping ping-pong block: reads each echo between two adjacent
+/// line samples, damps and cross-feeds it, writes the saturated feedback, and leaves the echo in
+/// `l`/`r` (which hold the send on entry). Each line sample is read and converted once: the
+/// upper sample of an interpolation pair is the next pair's lower one.
+#[cfg_attr(target_os = "none", inline(never))]
+#[cfg_attr(not(target_os = "none"), inline)]
+#[cfg_attr(tonband_optimize_attr, optimize(speed))]
+fn steady_echo_run(
+    l: &mut [f32],
+    r: &mut [f32],
+    lines: EchoWindows<'_>,
+    p: EchoStep,
+    lp: &mut [f32; 2],
+) {
+    let (Some((&first_l, next_l)), Some((&first_r, next_r))) =
+        (lines.rd_l.split_first(), lines.rd_r.split_first())
+    else {
+        return;
+    };
+    let [mut lp0, mut lp1] = *lp;
+    let mut al = f32::from(first_l);
+    let mut ar = f32::from(first_r);
+    for (((sl, sr), (&nl, &nr)), (dst_l, dst_r)) in l
+        .iter_mut()
+        .zip(r.iter_mut())
+        .zip(next_l.iter().zip(next_r))
+        .zip(lines.wr_l.iter_mut().zip(lines.wr_r.iter_mut()))
+    {
+        let xl = *sl;
+        let xr = *sr;
+        let bl = f32::from(nl);
+        let br = f32::from(nr);
+        let dl = (al + p.frac * (bl - al)) * INV_I16_FULL_SCALE;
+        let dr = (ar + p.frac * (br - ar)) * INV_I16_FULL_SCALE;
+        al = bl;
+        ar = br;
+        lp0 += (dl - lp0) * p.one_m_dmp;
+        lp1 += (dr - lp1) * p.one_m_dmp;
+        let mono = xl * HALF_MONO_SCALE + xr * HALF_MONO_SCALE;
+        let wl = p.pp * (mono + p.fb * lp1) + p.one_m_pp * (xl + p.fb * lp0);
+        let wr = p.pp * (p.fb * lp0) + p.one_m_pp * (xr + p.fb * lp1);
+        *dst_l = to_i16_sat(wl);
+        *dst_r = to_i16_sat(wr);
+        *sl = dl;
+        *sr = dr;
+    }
+    *lp = [lp0, lp1];
 }
 
 /// Stereo `i16` circular delay line buffers (`2 * N * 2` bytes).
@@ -248,28 +321,26 @@ impl<const N: usize> CompactPingPongDelay<N> {
             if disjoint {
                 let (rd_l, wr_l) = Self::split_disjoint_slices(&mut lines.l, ri, w, n);
                 let (rd_r, wr_r) = Self::split_disjoint_slices(&mut lines.r, ri, w, n);
-                for (((sl, sr), (pair_l, pair_r)), (dst_l, dst_r)) in l[..n]
-                    .iter_mut()
-                    .zip(&mut r[..n])
-                    .zip(rd_l.windows(2).zip(rd_r.windows(2)))
-                    .zip(wr_l.iter_mut().zip(wr_r.iter_mut()))
-                {
-                    let xl = *sl;
-                    let xr = *sr;
-                    let al = f32::from(pair_l[0]);
-                    let ar = f32::from(pair_r[0]);
-                    let dl = (al + frac * (f32::from(pair_l[1]) - al)) * INV_I16_FULL_SCALE;
-                    let dr = (ar + frac * (f32::from(pair_r[1]) - ar)) * INV_I16_FULL_SCALE;
-                    lp0 += (dl - lp0) * one_m_dmp;
-                    lp1 += (dr - lp1) * one_m_dmp;
-                    let mono = xl * HALF_MONO_SCALE + xr * HALF_MONO_SCALE;
-                    let wl = pp * (mono + fb * lp1) + one_m_pp * (xl + fb * lp0);
-                    let wr = pp * (fb * lp0) + one_m_pp * (xr + fb * lp1);
-                    *dst_l = to_i16_sat(wl);
-                    *dst_r = to_i16_sat(wr);
-                    *sl = dl;
-                    *sr = dr;
-                }
+                let mut lp = [lp0, lp1];
+                steady_echo_run(
+                    &mut l[..n],
+                    &mut r[..n],
+                    EchoWindows {
+                        rd_l,
+                        rd_r,
+                        wr_l,
+                        wr_r,
+                    },
+                    EchoStep {
+                        frac,
+                        one_m_dmp,
+                        fb,
+                        pp,
+                        one_m_pp,
+                    },
+                    &mut lp,
+                );
+                [lp0, lp1] = lp;
                 w += n;
                 if w >= N {
                     w = 0;
@@ -815,20 +886,23 @@ impl CompactPlateReverb {
             );
 
             if hq {
-                let mut u = [0.0f32; PLATE_SCRATCH_CHUNK];
-                for (ch_idx, (dst, src24)) in [(&mut *cl, &yl[..half]), (&mut *cr, &yr[..half])]
-                    .into_iter()
-                    .enumerate()
+                // Upsampled straight into the wet mix (no scratch pass).
+                let add_only = (dry - 1.0).abs() <= f32::EPSILON;
+                for (up, (dst, src24)) in self
+                    .up
+                    .iter_mut()
+                    .zip([(&mut *cl, &yl[..half]), (&mut *cr, &yr[..half])])
                 {
-                    self.up[ch_idx].process_block(src24, &mut u[..len]);
-                    if (dry - 1.0).abs() <= f32::EPSILON {
-                        for (d, &s) in dst.iter_mut().zip(&u[..len]) {
-                            *d += s * wet;
-                        }
+                    if add_only {
+                        up.process_block_into_pairs(src24, dst, |d, even, odd| {
+                            d[0] += even * wet;
+                            d[1] += odd * wet;
+                        });
                     } else {
-                        for (d, &s) in dst.iter_mut().zip(&u[..len]) {
-                            *d = *d * dry + s * wet;
-                        }
+                        up.process_block_into_pairs(src24, dst, |d, even, odd| {
+                            d[0] = d[0] * dry + even * wet;
+                            d[1] = d[1] * dry + odd * wet;
+                        });
                     }
                 }
             } else {
@@ -918,206 +992,4 @@ impl CompactPlateReverb {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn test_compact_ping_pong_delay_alternates_channels() {
-        let mut lines = CompactDelayLines::<1024>::new_zeroed_box();
-        let mut dly = CompactPingPongDelay::<1024>::new(64.0);
-        let params = CompactPingPongParams {
-            delay_samples: 64.0,
-            feedback: 0.6,
-            damping: 0.1,
-            ping_pong: 1.0,
-            glide_coeff: 0.0005,
-        };
-        let mut in_l = [0.0f32; 256];
-        let in_r = [0.0f32; 256];
-        in_l[0] = 1.0;
-        let mut out_l = [0.0f32; 256];
-        let mut out_r = [0.0f32; 256];
-        dly.process_send_block(&mut lines, &in_l, &in_r, &mut out_l, &mut out_r, params);
-
-        assert!(
-            out_l[64].abs() > 0.4 && out_r[64].abs() < 1e-4,
-            "first echo should appear on L at 64: L={}, R={}",
-            out_l[64],
-            out_r[64]
-        );
-        assert!(
-            out_r[128].abs() > 0.15,
-            "second echo should bounce to R at 128: R={}",
-            out_r[128]
-        );
-    }
-
-    #[test]
-    fn test_compact_plate_reverb_impulse_tail_and_decorrelation() {
-        let mut room = CompactRoomBuffers::<1024>::new_zeroed_box();
-        let mut plate = CompactPlateReverb::new();
-        let params = CompactPlateParams {
-            decay: 0.72,
-            damping: 0.3,
-            pre_delay_samples: 120,
-            inv_sample_rate: 1.0 / 48_000.0,
-            quality: CompactPlateQuality::Hq,
-        };
-        let mut l = [0.0f32; 128];
-        let mut r = [0.0f32; 128];
-        l[0] = 1.0;
-        r[0] = 1.0;
-        let mut energy_l = 0.0f32;
-        let mut energy_r = 0.0f32;
-        let mut diff_energy = 0.0f32;
-        for blk in 0..40 {
-            if blk > 0 {
-                l.fill(0.0);
-                r.fill(0.0);
-            }
-            plate.mix_block(
-                &mut room.plate,
-                &mut l,
-                &mut r,
-                CompactPlateMix::in_place(0.0, 0.6),
-                params,
-            );
-            for i in 0..128 {
-                assert!(l[i].is_finite() && r[i].is_finite());
-                energy_l += l[i] * l[i];
-                energy_r += r[i] * r[i];
-                let d = l[i] - r[i];
-                diff_energy += d * d;
-            }
-        }
-        assert!(energy_l > 0.01 && energy_r > 0.01, "expected audible tail");
-        assert!(
-            diff_energy > 0.005,
-            "expected decorrelated stereo plate output"
-        );
-    }
-
-    #[test]
-    fn test_compact_ping_pong_delay_clamps_small_ring_and_invalid_delays() {
-        let mut lines = CompactDelayLines::<4096>::new_zeroed_box();
-        let mut dly = CompactPingPongDelay::<4096>::default();
-        let params = CompactPingPongParams {
-            delay_samples: 512.0,
-            feedback: 0.45,
-            damping: 0.2,
-            ping_pong: 1.0,
-            glide_coeff: 0.0005,
-        };
-        let mut l = [0.0f32; 128];
-        let mut r = [0.0f32; 128];
-        l[0] = 0.05;
-        for blk in 0..80 {
-            if blk > 0 {
-                l.fill(0.0);
-                r.fill(0.0);
-            }
-            dly.process_send_in_place(&mut lines, &mut l, &mut r, params);
-            for (&sl, &sr) in l.iter().zip(&r) {
-                assert!(
-                    sl.is_finite() && sr.is_finite() && sl.abs() <= 0.1 && sr.abs() <= 0.1,
-                    "small-ring default delay exploded: L={sl}, R={sr}"
-                );
-            }
-        }
-
-        // Also verify reset/snap_delay/new clamp huge, negative, and NaN delays.
-        dly.reset(99_999.0);
-        assert!((dly.cur_delay - 4092.0).abs() <= f32::EPSILON);
-        dly.snap_delay(-12.0);
-        assert!((dly.cur_delay - 1.0).abs() <= f32::EPSILON);
-        dly.snap_delay(f32::NAN);
-        assert!((dly.cur_delay - 1.0).abs() <= f32::EPSILON);
-        let nan_dly = CompactPingPongDelay::<4096>::new(f32::NAN);
-        assert!((nan_dly.cur_delay - 1.0).abs() <= f32::EPSILON);
-    }
-
-    #[test]
-    fn test_compact_plate_reverb_bounds_short_mono_send_without_panicking() {
-        let mut room = CompactRoomBuffers::<1024>::new_zeroed_box();
-        for quality in [CompactPlateQuality::Hq, CompactPlateQuality::Classic] {
-            let mut plate = CompactPlateReverb::new();
-            room.clear();
-            let params = CompactPlateParams {
-                decay: 0.7,
-                damping: 0.3,
-                pre_delay_samples: 64,
-                inv_sample_rate: 1.0 / 48_000.0,
-                quality,
-            };
-            let mut short_mono = [0.0f32; 32];
-            short_mono[0] = 0.5;
-            let mut l = [0.0f32; 64];
-            let mut r = [0.0f32; 64];
-            plate.mix_block(
-                &mut room.plate,
-                &mut l,
-                &mut r,
-                CompactPlateMix::from_mono(&short_mono, 1.0, 0.5),
-                params,
-            );
-            for (&sl, &sr) in l.iter().zip(&r) {
-                assert!(sl.is_finite() && sr.is_finite());
-            }
-            // Tail past short_mono.len() must stay untouched.
-            assert!(l[32..].iter().all(|&s| s == 0.0));
-            assert!(r[32..].iter().all(|&s| s == 0.0));
-        }
-    }
-
-    #[test]
-    fn test_compact_ping_pong_delay_disjoint_and_wrap_match_sample_by_sample() {
-        const N: usize = 512;
-        for delay_samples in [37.25_f32, 160.5_f32, 311.75_f32] {
-            let params = CompactPingPongParams {
-                delay_samples,
-                feedback: 0.58,
-                damping: 0.27,
-                ping_pong: 0.85,
-                glide_coeff: 0.0005,
-            };
-            let mut lines_blk = CompactDelayLines::<N>::new_zeroed_box();
-            let mut dly_blk = CompactPingPongDelay::<N>::new(delay_samples);
-            let mut lines_ref = CompactDelayLines::<N>::new_zeroed_box();
-            let mut dly_ref = CompactPingPongDelay::<N>::new(delay_samples);
-
-            // Process 16 blocks of 128 samples (> 4 full ring wraps) exercising
-            // ri < w, w < ri, wrap-around boundaries, and short-delay overlap.
-            for blk in 0..16u32 {
-                let mut l_blk = [0.0f32; 128];
-                let mut r_blk = [0.0f32; 128];
-                for i in 0..128 {
-                    let t = (blk * 128 + i as u32) as f32;
-                    l_blk[i] = (t * 0.031).sin() * 0.4;
-                    r_blk[i] = (t * 0.047).cos() * 0.35;
-                }
-                let mut l_ref = l_blk;
-                let mut r_ref = r_blk;
-
-                dly_blk.process_send_in_place(&mut lines_blk, &mut l_blk, &mut r_blk, params);
-                for i in 0..128 {
-                    dly_ref.process_send_in_place(
-                        &mut lines_ref,
-                        &mut l_ref[i..=i],
-                        &mut r_ref[i..=i],
-                        params,
-                    );
-                }
-                for i in 0..128 {
-                    assert!(
-                        (l_blk[i] - l_ref[i]).abs() <= 1e-6 && (r_blk[i] - r_ref[i]).abs() <= 1e-6,
-                        "delay={delay_samples} blk={blk} i={i}: blk=({},{}) ref=({},{})",
-                        l_blk[i],
-                        r_blk[i],
-                        l_ref[i],
-                        r_ref[i]
-                    );
-                }
-            }
-        }
-    }
-}
+mod tests;
