@@ -829,10 +829,16 @@ impl super::FmSynthNode {
     ) {
         use super::LFO_PITCH_SEMITONES;
         const OVERSAMPLE_STRIDE: usize = if cfg!(feature = "mcu-lite") { 1 } else { 2 };
+        // On MCU builds, refresh slewing/vibrato operator phase increments every 8 frames instead
+        // of every frame (5x f32 -> u64 phase conversions dominate the slewing path on scalar MCUs).
+        #[cfg(feature = "mcu-lite")]
+        const DYN_INC_STRIDE: usize = 8;
         let cross_mod_active = params.cross_mod_depth > super::CROSS_MOD_ACTIVE_EPSILON;
         let pitch_lfo_active = params.lfo_dest == super::FmLfoDest::Pitch;
         let op_ratios = core::array::from_fn(|k| voice.operators[k].ratio);
         let op_offsets = core::array::from_fn(|k| voice.operators[k].offset);
+        #[cfg(feature = "mcu-lite")]
+        let mut dyn_incs: Option<([u64; 4], [f32; 4])> = None;
 
         for (j, out_slot) in out
             .as_chunks_mut::<OVERSAMPLE_STRIDE>()
@@ -856,14 +862,34 @@ impl super::FmSynthNode {
 
             let (phase_incs_u64, phase_incs) =
                 if !freq_slewing && (vibrato - 1.0).abs() <= f32::EPSILON {
+                    #[cfg(feature = "mcu-lite")]
+                    {
+                        dyn_incs = None;
+                    }
                     static_phase_incs
                 } else {
-                    super::algorithms::compute_operator_phase_incs_u64(
-                        voice.current_freq * vibrato,
-                        setup.inv_2x_sample_rate,
-                        op_ratios,
-                        op_offsets.map(|off| off * vibrato),
-                    )
+                    #[cfg(feature = "mcu-lite")]
+                    if let Some(held) = dyn_incs.filter(|_| !j.is_multiple_of(DYN_INC_STRIDE)) {
+                        held
+                    } else {
+                        let incs = super::algorithms::compute_operator_phase_incs_u64(
+                            voice.current_freq * vibrato,
+                            setup.inv_2x_sample_rate,
+                            op_ratios,
+                            op_offsets.map(|off| off * vibrato),
+                        );
+                        dyn_incs = Some(incs);
+                        incs
+                    }
+                    #[cfg(not(feature = "mcu-lite"))]
+                    {
+                        super::algorithms::compute_operator_phase_incs_u64(
+                            voice.current_freq * vibrato,
+                            setup.inv_2x_sample_rate,
+                            op_ratios,
+                            op_offsets.map(|off| off * vibrato),
+                        )
+                    }
                 };
 
             let cross_mod = if cross_mod_active {
