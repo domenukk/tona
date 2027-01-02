@@ -45,7 +45,8 @@ pub use crate::{
         },
         filter::{TptSvfCoeffs, TptSvfOutputs, TptSvfState},
         perf_fx::{
-            MasterPerfFx, PerfCrushParams, PerfFxInput, PerfGateMode, PerfRiserInput, PerfXyFilter,
+            MasterPerfFx, PerfCrushParams, PerfFxInput, PerfFxRefs, PerfGateMode, PerfRiserInput,
+            PerfTapeParams, PerfXyFilter,
         },
     },
     embedded_graph::{EmbeddedParameterDescriptor, EmbeddedPortDescriptor},

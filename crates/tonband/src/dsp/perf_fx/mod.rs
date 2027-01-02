@@ -1,12 +1,30 @@
-//! Zero-heap master performance FX processor (DJ LP/HP filter, 4-stage quadrature stereo
-//! phaser, bar-synced stereo bandpass riser, synced/free chopper gate, and tape-brake helpers).
+//! Zero-heap master performance FX processor.
+//!
+//! Includes a DJ LP/HP filter, musical companded bit/SR crusher with clean sub-bass
+//! preservation and resonant DAC reconstruction filter, analog tape/vinyl wow+flutter+warmth
+//! processor, 4-stage quadrature stereo phaser, bar-synced stereo bandpass riser, synced/free
+//! chopper gate, and tape-brake helpers.
+
+mod crush;
+mod tape;
+
+pub use crush::PerfCrushParams;
+pub use tape::PerfTapeParams;
+
+use crush::{CRUSH_WET_EPS, CrushState};
+use tape::{TAPE_RNG_SEED_L, TAPE_RNG_SEED_R, TAPE_WET_EPS, TapeState};
 
 use crate::{
     dsp::{
         filter::{TptSvfCoeffs, TptSvfState},
         math::cubic_sat,
     },
-    fast_math::{FastMathExt, exact::fmod_pos_f32, exp::fast_exp2, trig::fast_sin_norm},
+    fast_math::{
+        FastMathExt,
+        exact::{clamp_f32, fmod_pos_f32, max_f32, min_f32},
+        exp::fast_exp2,
+        trig::fast_sin_norm,
+    },
 };
 
 const RISER_RNG_SEED_L: u32 = 0x1234_5678;
@@ -31,18 +49,20 @@ const TAPE_BRAKE_MIN_VEL: f32 = 0.05;
 const TAPE_BRAKE_UNITY_EPS: f32 = 0.998;
 const TAPE_BRAKE_MIN_SEMIS: f32 = -24.0;
 const SEMITONES_PER_OCTAVE: f32 = 12.0;
-const CRUSH_SILENCE_GATE: f32 = 0.0025;
-const CRUSH_ROUND_HALF: f32 = 0.5;
 
 /// Computes the tape-stop pitch offset in semitones (`0.0` at unity speed, smoothly down to `-24.0`).
 #[inline]
 #[must_use]
 pub fn tape_brake_semis(velocity: f32) -> f32 {
-    let clamped = velocity.clamp(TAPE_BRAKE_MIN_VEL, 1.0);
+    let clamped = clamp_f32(velocity, TAPE_BRAKE_MIN_VEL, 1.0);
     if clamped >= TAPE_BRAKE_UNITY_EPS {
         0.0
     } else {
-        (SEMITONES_PER_OCTAVE * clamped.fast_log2()).clamp(TAPE_BRAKE_MIN_SEMIS, 0.0)
+        clamp_f32(
+            SEMITONES_PER_OCTAVE * clamped.fast_log2(),
+            TAPE_BRAKE_MIN_SEMIS,
+            0.0,
+        )
     }
 }
 
@@ -64,7 +84,7 @@ fn svf_coeffs(g: f32, k: f32) -> TptSvfCoeffs {
 #[cfg_attr(target_os = "none", inline(never))]
 #[must_use]
 fn svf_g_with<T: Fn(f32) -> f32>(hz: f32, inv_fs: f32, tan_pi: &T) -> f32 {
-    tan_pi((hz * inv_fs).clamp(0.0004, 0.36)).clamp(0.001, 2.2)
+    clamp_f32(tan_pi(clamp_f32(hz * inv_fs, 0.0004, 0.36)), 0.001, 2.2)
 }
 
 /// Computes the DJ low-pass cutoff frequency (Hz) for bipolar DJ filter `dj in [-1.0, 0.0)`.
@@ -110,21 +130,12 @@ pub struct PerfXyFilter {
     pub x: f32,
 }
 
-/// Lo-Fi bit-depth and sample-rate crusher settings for [`MasterPerfFx`].
-#[derive(Debug, Clone, Copy, PartialEq)]
-pub struct PerfCrushParams {
-    /// Sample-and-hold decimation period in samples (`>= 1`).
-    pub hold_samples: u8,
-    /// Quantization levels per unit amplitude (e.g. `48.0` for 12-bit, `7.0` for gritty lo-fi).
-    pub levels: f32,
-    /// Precomputed reciprocal `1.0 / levels` to avoid per-sample division.
-    pub inv_levels: f32,
-    /// Post-quantizer one-pole low-pass smoothing coefficient in `(0.0, 1.0]`.
-    pub lp_alpha: f32,
-    /// Wet/dry mix in `0.0..=1.0`.
-    pub wet: f32,
-    /// Pre-quantization makeup gain.
-    pub makeup: f32,
+/// Zero-copy borrowed references to optional [`PerfCrushParams`] and [`PerfTapeParams`]
+/// presets, avoiding stack copies on constrained MCU targets.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct PerfFxRefs<'a> {
+    pub crush: Option<&'a PerfCrushParams>,
+    pub tape: Option<&'a PerfTapeParams>,
 }
 
 /// Block-rate control snapshot passed to [`MasterPerfFx::process`].
@@ -137,6 +148,8 @@ pub struct PerfFxInput {
     pub ppq: u32,
     /// Optional Lo-Fi bit-depth and sample-rate crusher applied before filters and gate.
     pub crush: Option<PerfCrushParams>,
+    /// Optional analog tape / vinyl wow+flutter+warmth processor.
+    pub tape: Option<PerfTapeParams>,
     /// Bipolar master DJ filter (`-1.0` LP .. `0.0` off .. `+1.0` HP).
     pub dj_filter: f32,
     /// Optional punch-in low-pass cutoff (Hz).
@@ -162,6 +175,7 @@ impl Default for PerfFxInput {
             transport_ticks: 0,
             ppq: 24,
             crush: None,
+            tape: None,
             dj_filter: 0.0,
             low_cut_hz: None,
             high_cut_hz: None,
@@ -209,49 +223,65 @@ fn phaser_channel(
 }
 
 #[cfg_attr(target_os = "none", inline(never))]
-fn crush_channel(
-    buf: &mut [f32],
-    spec: &PerfCrushParams,
-    mut cnt: u8,
-    hold: &mut f32,
-    lp: &mut f32,
-) -> u8 {
-    let hold_period = spec.hold_samples.max(1);
-    let levels = spec.levels;
-    let inv_levels = spec.inv_levels;
-    let alpha = spec.lp_alpha;
-    let one_minus_a = 1.0 - alpha;
-    let wet = spec.wet;
-    let dry = 1.0 - wet;
-    let makeup = spec.makeup;
-    let mut h = *hold;
-    let mut f = *lp;
-    for s in buf.iter_mut() {
-        let x = *s;
-        if cnt == 0 {
-            let c = (x * makeup).clamp(-1.0, 1.0);
-            h = if c > -CRUSH_SILENCE_GATE && c < CRUSH_SILENCE_GATE {
-                0.0
-            } else {
-                let sc = c * levels;
-                let round_bias = if sc >= 0.0 {
-                    CRUSH_ROUND_HALF
-                } else {
-                    -CRUSH_ROUND_HALF
-                };
-                ((sc + round_bias) as i32) as f32 * inv_levels
-            };
+fn svf_channel(buf: &mut [f32], st: &mut TptSvfState, coeffs: TptSvfCoeffs, highpass: bool) {
+    if highpass {
+        for sample in buf.iter_mut() {
+            *sample = st.tick_hp(*sample, coeffs);
         }
-        cnt = cnt.wrapping_add(1);
-        if cnt >= hold_period {
-            cnt = 0;
+    } else {
+        for sample in buf.iter_mut() {
+            *sample = st.tick_lp(*sample, coeffs);
         }
-        f = alpha * h + one_minus_a * f;
-        *s = x * dry + f * wet;
     }
-    *hold = h;
-    *lp = f;
-    cnt
+}
+
+struct SvfBandUpdate {
+    want: bool,
+    target_g: f32,
+    open_g: f32,
+    bypass_eps: f32,
+    k: f32,
+    highpass: bool,
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn step_svf_band(
+    l: &mut [f32],
+    r: &mut [f32],
+    g: &mut f32,
+    st_l: &mut TptSvfState,
+    st_r: &mut TptSvfState,
+    u: &SvfBandUpdate,
+) {
+    let alpha = if u.want {
+        FILTER_GLIDE_CLOSE
+    } else {
+        FILTER_GLIDE_OPEN
+    };
+    *g += (u.target_g - *g) * alpha;
+    if !u.want && (*g - u.open_g).abs() <= u.bypass_eps {
+        *g = u.open_g;
+        *st_l = TptSvfState::ZERO;
+        *st_r = TptSvfState::ZERO;
+    } else {
+        let coeffs = svf_coeffs(*g, u.k);
+        svf_channel(l, st_l, coeffs, u.highpass);
+        svf_channel(r, st_r, coeffs, u.highpass);
+    }
+}
+
+#[cfg_attr(target_os = "none", inline(never))]
+fn riser_channel(
+    buf: &mut [f32],
+    st: &mut TptSvfState,
+    rng: &mut u32,
+    coeffs: TptSvfCoeffs,
+    gain: f32,
+) {
+    for sample in buf.iter_mut() {
+        let n = xorshift32_bipolar(rng);
+        *sample += cubic_sat(st.tick_bp(n, coeffs) * gain);
+    }
 }
 
 /// Zero-heap stereo master performance FX processor.
@@ -276,11 +306,8 @@ pub struct MasterPerfFx {
     ap_r: [f32; PHASER_STAGES],
     fb_l: f32,
     fb_r: f32,
-    crush_hold_l: f32,
-    crush_hold_r: f32,
-    crush_lp_l: f32,
-    crush_lp_r: f32,
-    crush_cnt: u8,
+    crush: CrushState,
+    tape: TapeState,
 }
 
 impl Default for MasterPerfFx {
@@ -314,21 +341,46 @@ impl MasterPerfFx {
             ap_r: [0.0; PHASER_STAGES],
             fb_l: 0.0,
             fb_r: 0.0,
-            crush_hold_l: 0.0,
-            crush_hold_r: 0.0,
-            crush_lp_l: 0.0,
-            crush_lp_r: 0.0,
-            crush_cnt: 0,
+            crush: CrushState::new(),
+            tape: TapeState::new(),
         }
     }
 
-    /// Resets all filter, phaser, riser, crusher, and gate envelopes to their idle state.
+    /// Initializes `MasterPerfFx` directly in uninitialized memory without staging the 2 KiB
+    /// tape ring buffer on the caller's stack (important on constrained MCU stacks).
+    pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) {
+        let ptr = slot.as_mut_ptr();
+        // SAFETY: Every field of `MasterPerfFx` is valid when zero-initialized (integers, floats,
+        // and arrays thereof), and all non-zero defaults are explicitly written immediately below.
+        unsafe {
+            ptr.write_bytes(0, 1);
+            core::ptr::addr_of_mut!((*ptr).lp_g).write(2.2);
+            core::ptr::addr_of_mut!((*ptr).hp_g).write(0.0014);
+            core::ptr::addr_of_mut!((*ptr).gate_env).write(1.0);
+            core::ptr::addr_of_mut!((*ptr).rng_l).write(RISER_RNG_SEED_L);
+            core::ptr::addr_of_mut!((*ptr).rng_r).write(RISER_RNG_SEED_R);
+            core::ptr::addr_of_mut!((*ptr).crush.phase).write(1.0);
+            core::ptr::addr_of_mut!((*ptr).crush.last).write(PerfCrushParams::NEUTRAL);
+            core::ptr::addr_of_mut!((*ptr).tape.rng).write([TAPE_RNG_SEED_L, TAPE_RNG_SEED_R]);
+            core::ptr::addr_of_mut!((*ptr).tape.last).write(PerfTapeParams::NEUTRAL);
+        }
+    }
+
+    /// Resets all filter, phaser, riser, crusher, tape, and gate envelopes to their idle state.
     pub fn reset(&mut self, sample_rate: f32) {
-        let sr = sample_rate.max(1.0);
+        let sr = max_f32(sample_rate, 1.0);
         self.lp_l = TptSvfState::ZERO;
         self.lp_r = TptSvfState::ZERO;
-        self.lp_g = Self::default_tan_pi((LP_OPEN_HZ / sr).clamp(0.0004, 0.36)).clamp(0.001, 2.2);
-        self.hp_g = Self::default_tan_pi((HP_OPEN_HZ / sr).clamp(0.0004, 0.36)).clamp(0.001, 2.2);
+        self.lp_g = clamp_f32(
+            Self::default_tan_pi(clamp_f32(LP_OPEN_HZ / sr, 0.0004, 0.36)),
+            0.001,
+            2.2,
+        );
+        self.hp_g = clamp_f32(
+            Self::default_tan_pi(clamp_f32(HP_OPEN_HZ / sr, 0.0004, 0.36)),
+            0.001,
+            2.2,
+        );
         self.hp_l = TptSvfState::ZERO;
         self.hp_r = TptSvfState::ZERO;
         self.gate_env = 1.0;
@@ -341,16 +393,8 @@ impl MasterPerfFx {
         self.ap_r = [0.0; PHASER_STAGES];
         self.fb_l = 0.0;
         self.fb_r = 0.0;
-        self.reset_crush();
-    }
-
-    #[inline]
-    const fn reset_crush(&mut self) {
-        self.crush_hold_l = 0.0;
-        self.crush_hold_r = 0.0;
-        self.crush_lp_l = 0.0;
-        self.crush_lp_r = 0.0;
-        self.crush_cnt = 0;
+        self.crush.reset();
+        self.tape.reset();
     }
 
     #[inline(always)]
@@ -378,7 +422,7 @@ impl MasterPerfFx {
 
     /// Processes stereo buffers `(l, r)` in place with caller-supplied normalized sine `sin2pi(0..1)`
     /// and pre-warp `tan_pi(f / fs)` functions (allowing SRAM-resident LUTs on bare-metal MCUs).
-    #[inline(always)]
+    #[inline]
     pub fn process_with_trig<S, T>(
         &mut self,
         l: &mut [f32],
@@ -390,36 +434,65 @@ impl MasterPerfFx {
         S: Fn(f32) -> f32,
         T: Fn(f32) -> f32,
     {
+        let refs = PerfFxRefs {
+            crush: input.crush.as_ref(),
+            tape: input.tape.as_ref(),
+        };
+        self.process_inner::<true, S, T>(l, r, &input, refs, sin2pi, tan_pi);
+    }
+
+    /// Zero-copy stereo processing entry point for constrained MCU targets.
+    ///
+    /// Takes `crush` and `tape` by reference via [`PerfFxRefs`] (avoiding stack copies from
+    /// static preset tables) and gates the 4-stage stereo phaser via `ENABLE_PHASER`.
+    #[inline]
+    pub fn process_with_trig_refs<const ENABLE_PHASER: bool, S, T>(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        input: &PerfFxInput,
+        refs: PerfFxRefs<'_>,
+        sin2pi: S,
+        tan_pi: T,
+    ) where
+        S: Fn(f32) -> f32,
+        T: Fn(f32) -> f32,
+    {
+        self.process_inner::<ENABLE_PHASER, S, T>(l, r, input, refs, sin2pi, tan_pi);
+    }
+
+    #[inline(always)]
+    fn process_inner<const ENABLE_PHASER: bool, S, T>(
+        &mut self,
+        l: &mut [f32],
+        r: &mut [f32],
+        input: &PerfFxInput,
+        refs: PerfFxRefs<'_>,
+        sin2pi: S,
+        tan_pi: T,
+    ) where
+        S: Fn(f32) -> f32,
+        T: Fn(f32) -> f32,
+    {
         let frames = l.len().min(r.len());
         if frames == 0 {
             return;
         }
-        // Run Lo-Fi bit/sample-rate crush before filters and gate so filters sculpt aliases
-        // and gate/cut cleanly silences any held sample.
-        if let Some(ref spec) = input.crush {
-            let start = self.crush_cnt;
-            let next_l = crush_channel(
-                &mut l[..frames],
-                spec,
-                start,
-                &mut self.crush_hold_l,
-                &mut self.crush_lp_l,
-            );
-            self.crush_cnt = crush_channel(
-                &mut r[..frames],
-                spec,
-                start,
-                &mut self.crush_hold_r,
-                &mut self.crush_lp_r,
-            );
-            debug_assert_eq!(next_l, self.crush_cnt);
-        } else if self.crush_cnt != 0 || self.crush_lp_l != 0.0 || self.crush_lp_r != 0.0 {
-            self.reset_crush();
-        }
-        let fs = input.sample_rate.max(1.0);
+        let (l, r) = (&mut l[..frames], &mut r[..frames]);
+        let fs = max_f32(input.sample_rate, 1.0);
         let inv_fs = 1.0 / fs;
         let dt_blk = frames as f32 * inv_fs;
-        let bpm = input.bpm.max(MIN_BPM);
+
+        // 1) Musical Lo-Fi bit/SR crusher before filters/gate (smooth engage/release crossfade)
+        if refs.crush.is_some() || self.crush.wet > CRUSH_WET_EPS {
+            self.crush.step_block(l, r, refs.crush, inv_fs, &tan_pi);
+        }
+
+        // 2) Analog tape / vinyl sim (zero idle cost; 5.3 ms prime prevents engage dip)
+        if refs.tape.is_some() || self.tape.wet > TAPE_WET_EPS {
+            self.tape.step_block(l, r, refs.tape, fs, &sin2pi);
+        }
+        let bpm = max_f32(input.bpm, MIN_BPM);
         let ppq = input.ppq.max(1);
 
         let gate_active = !matches!(input.gate, PerfGateMode::Off);
@@ -452,46 +525,46 @@ impl MasterPerfFx {
         if let Some(xy) = input.xy_filter {
             if xy.x < 0.45 {
                 want_lp = true;
-                let u = (xy.x / 0.45).clamp(0.0, 1.0);
-                lp_hz = lp_hz.min(exp2_hz(130.0, u * 6.8));
-                lp_k = lp_k.min(0.28);
+                let u = clamp_f32(xy.x / 0.45, 0.0, 1.0);
+                lp_hz = min_f32(lp_hz, exp2_hz(130.0, u * 6.8));
+                lp_k = min_f32(lp_k, 0.28);
             } else if xy.x > 0.55 {
                 want_hp = true;
-                let u = ((xy.x - 0.55) / 0.45).clamp(0.0, 1.0);
-                hp_hz = hp_hz.max(exp2_hz(38.0, u * 6.5));
-                hp_k = hp_k.min(0.32);
+                let u = clamp_f32((xy.x - 0.55) / 0.45, 0.0, 1.0);
+                hp_hz = max_f32(hp_hz, exp2_hz(38.0, u * 6.5));
+                hp_k = min_f32(hp_k, 0.32);
             }
         }
 
         if let Some(hz) = input.low_cut_hz {
             want_lp = true;
-            lp_hz = lp_hz.min(hz);
+            lp_hz = min_f32(lp_hz, hz);
             lp_k = 0.24;
         }
         if let Some(hz) = input.high_cut_hz {
             want_hp = true;
-            hp_hz = hp_hz.max(hz);
+            hp_hz = max_f32(hp_hz, hz);
             hp_k = 0.32;
         }
         if input.tape_brake_vel < 0.98 {
             want_lp = true;
             let tape_hz = exp2_hz(480.0, input.tape_brake_vel * 5.2);
-            lp_hz = lp_hz.min(tape_hz);
-            lp_k = lp_k.min(0.85);
+            lp_hz = min_f32(lp_hz, tape_hz);
+            lp_k = min_f32(lp_k, 0.85);
         }
 
         if input.riser.active {
             if input.playing {
                 self.riser_amt += (input.riser.playing_level - self.riser_amt) * 0.35;
             } else {
-                let bars = input.riser.free_bars.max(1.0);
+                let bars = max_f32(input.riser.free_bars, 1.0);
                 let dur_sec = bars * 4.0 * 60.0 / bpm;
-                self.riser_amt = (self.riser_amt + dt_blk / dur_sec).min(1.0);
+                self.riser_amt = min_f32(self.riser_amt + dt_blk / dur_sec, 1.0);
             }
             want_hp = true;
-            hp_hz = hp_hz.max(60.0 + self.riser_amt * 1500.0);
+            hp_hz = max_f32(hp_hz, 60.0 + self.riser_amt * 1500.0);
         } else if self.riser_amt > 0.0 {
-            self.riser_amt = (self.riser_amt - dt_blk * 4.5).max(0.0);
+            self.riser_amt = max_f32(self.riser_amt - dt_blk * 4.5, 0.0);
         }
 
         let lp_open_g = svf_g_with(LP_OPEN_HZ, inv_fs, &tan_pi);
@@ -501,16 +574,19 @@ impl MasterPerfFx {
         let use_lp = want_lp || lp_gliding;
         let use_hp = want_hp || hp_gliding;
 
-        if input.warp_depth.is_some() {
-            self.warp_wet = (self.warp_wet + 0.18).min(1.0);
-        } else if self.warp_wet > 0.0 {
-            self.warp_wet = (self.warp_wet - 0.14).max(0.0);
+        if ENABLE_PHASER {
+            if input.warp_depth.is_some() {
+                self.warp_wet = min_f32(self.warp_wet + 0.18, 1.0);
+            } else if self.warp_wet > 0.0 {
+                self.warp_wet = max_f32(self.warp_wet - 0.14, 0.0);
+            }
         }
 
+        let phaser_on = ENABLE_PHASER && self.warp_wet > 0.001;
         if !use_lp
             && !use_hp
             && !gate_active
-            && self.warp_wet <= 0.001
+            && !phaser_on
             && self.riser_amt <= 0.001
             && self.gate_env >= 0.999
         {
@@ -523,23 +599,21 @@ impl MasterPerfFx {
             } else {
                 lp_open_g
             };
-            let alpha = if want_lp {
-                FILTER_GLIDE_CLOSE
-            } else {
-                FILTER_GLIDE_OPEN
-            };
-            self.lp_g += (target_g - self.lp_g) * alpha;
-            if !want_lp && (lp_open_g - self.lp_g).abs() <= LP_BYPASS_EPS {
-                self.lp_g = lp_open_g;
-                self.lp_l = TptSvfState::ZERO;
-                self.lp_r = TptSvfState::ZERO;
-            } else {
-                let coeffs = svf_coeffs(self.lp_g, lp_k);
-                for (sl, sr) in l[..frames].iter_mut().zip(&mut r[..frames]) {
-                    *sl = self.lp_l.tick_lp(*sl, coeffs);
-                    *sr = self.lp_r.tick_lp(*sr, coeffs);
-                }
-            }
+            step_svf_band(
+                l,
+                r,
+                &mut self.lp_g,
+                &mut self.lp_l,
+                &mut self.lp_r,
+                &SvfBandUpdate {
+                    want: want_lp,
+                    target_g,
+                    open_g: lp_open_g,
+                    bypass_eps: LP_BYPASS_EPS,
+                    k: lp_k,
+                    highpass: false,
+                },
+            );
         }
 
         if use_hp {
@@ -548,30 +622,28 @@ impl MasterPerfFx {
             } else {
                 hp_open_g
             };
-            let alpha = if want_hp {
-                FILTER_GLIDE_CLOSE
-            } else {
-                FILTER_GLIDE_OPEN
-            };
-            self.hp_g += (target_g - self.hp_g) * alpha;
-            if !want_hp && (self.hp_g - hp_open_g).abs() <= HP_BYPASS_EPS {
-                self.hp_g = hp_open_g;
-                self.hp_l = TptSvfState::ZERO;
-                self.hp_r = TptSvfState::ZERO;
-            } else {
-                let coeffs = svf_coeffs(self.hp_g, hp_k);
-                for (sl, sr) in l[..frames].iter_mut().zip(&mut r[..frames]) {
-                    *sl = self.hp_l.tick_hp(*sl, coeffs);
-                    *sr = self.hp_r.tick_hp(*sr, coeffs);
-                }
-            }
+            step_svf_band(
+                l,
+                r,
+                &mut self.hp_g,
+                &mut self.hp_l,
+                &mut self.hp_r,
+                &SvfBandUpdate {
+                    want: want_hp,
+                    target_g,
+                    open_g: hp_open_g,
+                    bypass_eps: HP_BYPASS_EPS,
+                    k: hp_k,
+                    highpass: true,
+                },
+            );
         }
 
-        if self.warp_wet > 0.001 {
-            let depth = input.warp_depth.unwrap_or(0.8).clamp(0.25, 1.5);
+        if phaser_on {
+            let depth = clamp_f32(input.warp_depth.unwrap_or(0.8), 0.25, 1.5);
             let rate = PHASER_RATE_HZ * (0.7 + 0.6 * depth);
-            let fb = (0.32 + 0.26 * depth).min(0.68);
-            let mix = 0.52 * self.warp_wet * depth.min(1.0);
+            let fb = min_f32(0.32 + 0.26 * depth, 0.68);
+            let mix = 0.52 * self.warp_wet * min_f32(depth, 1.0);
             self.warp_ph += rate * dt_blk;
             if self.warp_ph >= 1.0 {
                 self.warp_ph -= 1.0;
@@ -580,22 +652,8 @@ impl MasterPerfFx {
             let qph = if ph >= 0.75 { ph - 0.75 } else { ph + 0.25 };
             let cl = 0.14 + 0.72 * (0.5 + 0.5 * sin2pi(ph));
             let cr = 0.14 + 0.72 * (0.5 + 0.5 * sin2pi(qph));
-            phaser_channel(
-                &mut l[..frames],
-                &mut self.ap_l,
-                &mut self.fb_l,
-                cl,
-                fb,
-                mix,
-            );
-            phaser_channel(
-                &mut r[..frames],
-                &mut self.ap_r,
-                &mut self.fb_r,
-                cr,
-                fb,
-                mix,
-            );
+            phaser_channel(l, &mut self.ap_l, &mut self.fb_l, cl, fb, mix);
+            phaser_channel(r, &mut self.ap_r, &mut self.fb_r, cr, fb, mix);
         }
 
         let target_gate = match input.gate {
@@ -606,7 +664,7 @@ impl MasterPerfFx {
             }
         };
         if target_gate < 0.999 || self.gate_env < 0.999 {
-            for (sl, sr) in l[..frames].iter_mut().zip(&mut r[..frames]) {
+            for (sl, sr) in l.iter_mut().zip(r.iter_mut()) {
                 self.gate_env += (target_gate - self.gate_env) * 0.04;
                 *sl *= self.gate_env;
                 *sr *= self.gate_env;
@@ -619,18 +677,16 @@ impl MasterPerfFx {
                 0.20,
             );
             let r_gain = self.riser_amt * 0.22;
-            for (sl, sr) in l[..frames].iter_mut().zip(&mut r[..frames]) {
-                let nl = xorshift32_bipolar(&mut self.rng_l);
-                let nr = xorshift32_bipolar(&mut self.rng_r);
-                *sl += cubic_sat(self.riser_l.tick_bp(nl, coeffs) * r_gain);
-                *sr += cubic_sat(self.riser_r.tick_bp(nr, coeffs) * r_gain);
-            }
+            riser_channel(l, &mut self.riser_l, &mut self.rng_l, coeffs, r_gain);
+            riser_channel(r, &mut self.riser_r, &mut self.rng_r, coeffs, r_gain);
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use core::f32::consts::TAU;
+
     use super::*;
 
     #[test]
@@ -690,40 +746,113 @@ mod tests {
     }
 
     #[test]
-    fn test_perf_fx_crush_quantizes_and_resets_cleanly() {
+    fn test_perf_fx_crush_compands_preserves_sub_and_resets_cleanly() {
         let mut fx = MasterPerfFx::new();
         fx.reset(48_000.0);
-        let mut l = [0.0f32; 64];
-        let mut r = [0.0f32; 64];
-        for i in 0..64 {
-            let v = (i as f32 / 64.0) * 2.0 - 1.0;
-            l[i] = v;
-            r[i] = -v;
-        }
+        let spec = PerfCrushParams {
+            rate_step: 0.25,
+            levels: 12.0,
+            inv_levels: 1.0 / 12.0,
+            compand_mu: 6.0,
+            drive: 1.6,
+            dac_hz: 5200.0,
+            dac_k: 0.72,
+            sub_keep: 0.85,
+            wet: 0.95,
+            makeup: 1.1,
+        };
         let input = PerfFxInput {
-            crush: Some(PerfCrushParams {
-                hold_samples: 8,
-                levels: 7.0,
-                inv_levels: 1.0 / 7.0,
-                lp_alpha: 1.0,
-                wet: 1.0,
-                makeup: 1.0,
-            }),
+            crush: Some(spec),
             ..PerfFxInput::default()
         };
-        fx.process(&mut l, &mut r, input);
-        assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
-        // Sample-and-hold period 8 keeps consecutive samples identical when lp_alpha == 1.0.
-        for j in 1..8 {
-            assert_eq!(l[j], l[0]);
-            assert_eq!(r[j], r[0]);
+        let mut l = [0.0f32; 128];
+        let mut r = [0.0f32; 128];
+        let mut phase = 0.0f32;
+        for _ in 0..8 {
+            for i in 0..128 {
+                let s = 0.5 * (phase * 55.0 * TAU / 48_000.0).sin()
+                    + 0.25 * (phase * 1800.0 * TAU / 48_000.0).sin();
+                l[i] = s;
+                r[i] = s;
+                phase += 1.0;
+            }
+            fx.process(&mut l, &mut r, input);
+            assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
         }
-        // Turning crush off clears internal state and leaves signal untouched.
+        let peak = l.iter().fold(0.0f32, |m, x| m.max(x.abs()));
+        assert!(
+            peak > 0.35 && peak < 1.2,
+            "crushed signal peak out of bounds: {peak}"
+        );
+
+        // Turning crush off fades out cleanly and leaves subsequent blocks bit-exact.
+        for _ in 0..5 {
+            l.fill(0.0);
+            r.fill(0.0);
+            fx.process(&mut l, &mut r, PerfFxInput::default());
+        }
         let orig = [0.123_f32, -0.456, 0.789, 0.0];
         let mut cl = orig;
         let mut cr = orig;
         fx.process(&mut cl, &mut cr, PerfFxInput::default());
         assert_eq!(cl, orig);
         assert_eq!(cr, orig);
+    }
+
+    #[test]
+    fn test_perf_fx_tape_modulates_warms_and_bypasses_cleanly() {
+        let mut fx = MasterPerfFx::new();
+        fx.reset(48_000.0);
+        let spec = PerfTapeParams {
+            wow_hz: 0.65,
+            wow_ms: 2.2,
+            flutter_hz: 5.8,
+            flutter_ms: 0.35,
+            drive: 1.65,
+            tone_hz: 5200.0,
+            hiss: 0.004,
+            crackle: 0.35,
+            wet: 0.92,
+        };
+        let input = PerfFxInput {
+            tape: Some(spec),
+            ..PerfFxInput::default()
+        };
+        let mut l = [0.0f32; 128];
+        let mut r = [0.0f32; 128];
+        let mut phase = 0.0f32;
+        let mut stereo_diff = 0.0f32;
+        for blk in 0..16 {
+            for i in 0..128 {
+                let s = 0.45 * (phase * 440.0 * TAU / 48_000.0).sin();
+                l[i] = s;
+                r[i] = s;
+                phase += 1.0;
+            }
+            fx.process(&mut l, &mut r, input);
+            assert!(l.iter().all(|x| x.is_finite()) && r.iter().all(|x| x.is_finite()));
+            if blk >= 8 {
+                for i in 0..128 {
+                    stereo_diff = stereo_diff.max((l[i] - r[i]).abs());
+                }
+            }
+        }
+        assert!(
+            stereo_diff > 0.01,
+            "quadrature wow/flutter should introduce stereo tape movement, got {stereo_diff}"
+        );
+
+        // Disengaging tape fades smoothly back to bit-exact bypass.
+        for _ in 0..8 {
+            l.fill(0.0);
+            r.fill(0.0);
+            fx.process(&mut l, &mut r, PerfFxInput::default());
+        }
+        let orig = [0.22_f32, -0.33, 0.44, -0.11];
+        let mut tl = orig;
+        let mut tr = orig;
+        fx.process(&mut tl, &mut tr, PerfFxInput::default());
+        assert_eq!(tl, orig);
+        assert_eq!(tr, orig);
     }
 }
