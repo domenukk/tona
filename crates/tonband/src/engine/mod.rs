@@ -10,7 +10,9 @@ pub use dag_pool::{
 pub use fixed_chain::{
     CpuCyclePeak, DEFAULT_CYCLE_PEAK_HOLD_BLOCKS, FixedChain, FixedChainConfig, SlotMailbox,
 };
-pub use voice_pool::{HeldNote, NoteStack, PoolVoice, StackNote, VoiceAlloc, VoicePool};
+pub use voice_pool::{
+    HeldMidiNote, HeldNote, NoteStack, PoolVoice, StackNote, VoiceAlloc, VoicePool,
+};
 pub mod types;
 pub use types::*;
 pub mod state;

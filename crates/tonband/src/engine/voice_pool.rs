@@ -7,6 +7,8 @@
 //! 3. Releasing voice (`is_active() && !is_gated()`) with smallest `age`.
 //! 4. Active gated voice with smallest `age`.
 
+use crate::events::MidiNote;
+
 /// Voice state interface queried by [`VoicePool`] for allocation, stealing, and overload shedding.
 pub trait PoolVoice {
     /// Returns `true` while the voice is sounding (gated or releasing).
@@ -21,18 +23,32 @@ pub trait PoolVoice {
 
 /// Entry stored inside a fixed-capacity monophonic last-note-priority [`NoteStack`].
 pub trait StackNote: Copy {
-    /// Returns the MIDI note number identifying this entry.
-    fn note(self) -> u8;
+    /// Strongly typed note identifier used for deduplication and removal.
+    type Key: Copy + PartialEq;
+
+    /// Returns the note identifier identifying this entry.
+    fn note(self) -> Self::Key;
 }
 
 impl StackNote for u8 {
-    #[inline]
-    fn note(self) -> u8 {
+    type Key = Self;
+
+    #[inline(always)]
+    fn note(self) -> Self::Key {
         self
     }
 }
 
-/// MIDI note paired with velocity for monophonic held-note stacks.
+impl StackNote for MidiNote {
+    type Key = Self;
+
+    #[inline(always)]
+    fn note(self) -> Self::Key {
+        self
+    }
+}
+
+/// Raw `u8` MIDI note paired with velocity for legacy monophonic held-note stacks.
 #[derive(Debug, Clone, Copy, Default, PartialEq)]
 pub struct HeldNote {
     pub note: u8,
@@ -40,8 +56,41 @@ pub struct HeldNote {
 }
 
 impl StackNote for HeldNote {
-    #[inline]
-    fn note(self) -> u8 {
+    type Key = u8;
+
+    #[inline(always)]
+    fn note(self) -> Self::Key {
+        self.note
+    }
+}
+
+/// Strongly typed [`MidiNote`] paired with velocity for monophonic held-note stacks.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct HeldMidiNote {
+    pub note: MidiNote,
+    pub velocity: f32,
+}
+
+impl HeldMidiNote {
+    /// Unread fill value for [`NoteStack::new`] initialization.
+    pub const EMPTY: Self = Self {
+        note: MidiNote::MIN,
+        velocity: 0.0,
+    };
+
+    /// Creates a held note entry for `note` and `velocity`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn new(note: MidiNote, velocity: f32) -> Self {
+        Self { note, velocity }
+    }
+}
+
+impl StackNote for HeldMidiNote {
+    type Key = MidiNote;
+
+    #[inline(always)]
+    fn note(self) -> Self::Key {
         self.note
     }
 }
@@ -97,7 +146,7 @@ impl<T: StackNote, const N: usize> NoteStack<T, N> {
 
     /// Removes `note` if present while preserving press order of remaining notes.
     #[inline]
-    pub fn remove(&mut self, note: u8) -> bool {
+    pub fn remove(&mut self, note: T::Key) -> bool {
         let mut i = 0;
         while i < self.len {
             if self.items[i].note() == note {
@@ -504,5 +553,40 @@ mod tests {
         );
         assert!(!pool.voices()[1].active);
         assert!(pool.voices()[0].active && pool.voices()[2].active);
+    }
+
+    #[test]
+    fn midi_note_is_zero_cost_and_niche_optimized_in_note_stack() {
+        assert_eq!(core::mem::size_of::<MidiNote>(), 1);
+        assert_eq!(core::mem::size_of::<Option<MidiNote>>(), 1);
+        assert_eq!(MidiNote::MIN.as_u8(), 0);
+        assert_eq!(MidiNote::MAX.as_u8(), 127);
+        assert_eq!(MidiNote::C3.as_u8(), 48);
+        assert_eq!(MidiNote::C4.as_u8(), 60);
+        assert_eq!(MidiNote::A4.as_u8(), 69);
+        assert_eq!(MidiNote::try_new(127), Some(MidiNote::MAX));
+        assert_eq!(MidiNote::try_new(128), None);
+        assert_eq!(MidiNote::new_clamped(250), MidiNote::MAX);
+        assert_eq!(MidiNote::from_u7(0x80 | MidiNote::C4.as_u8()), MidiNote::C4);
+        assert!(MidiNote::C3 < MidiNote::C4 && MidiNote::C4 < MidiNote::A4);
+
+        assert_eq!(MidiNote::encode_option(None), 0);
+        assert_eq!(MidiNote::decode_option(0), None);
+        assert_eq!(MidiNote::decode_option(129), None);
+        for raw in 0..=MidiNote::MAX_RAW {
+            let note = MidiNote::try_new(raw).expect("valid 7-bit note");
+            assert_eq!(note.as_u8(), raw);
+            let encoded = MidiNote::encode_option(Some(note));
+            assert_eq!(MidiNote::decode_option(encoded), Some(note));
+        }
+
+        let mut stack = NoteStack::<HeldMidiNote, 3>::new(HeldMidiNote::EMPTY);
+        stack.push(HeldMidiNote::new(MidiNote::C3, 0.7));
+        stack.push(HeldMidiNote::new(MidiNote::C4, 0.9));
+        stack.push(HeldMidiNote::new(MidiNote::A4, 1.0));
+        assert_eq!(stack.top(), Some(HeldMidiNote::new(MidiNote::A4, 1.0)));
+        assert!(!stack.remove(MidiNote::MIN));
+        assert!(stack.remove(MidiNote::A4));
+        assert_eq!(stack.top().map(StackNote::note), Some(MidiNote::C4));
     }
 }

@@ -31,7 +31,8 @@ pub use crate::RealtimeAudioDriver;
 pub use crate::{
     AudioBuffer, AudioBufferPool, AudioCommand, DataBatch, DataType, DataValue, EmbeddedGraphError,
     EmbeddedModularGraph, EmbeddedModuleDescriptor, EmbeddedModuleSummary, GraphNode, MidiEvent,
-    NodeDefinition, NodeId, ParamEnum, PortDefinition, ProcessContext, TimedMidiEvent, audio_node,
+    MidiNote, MidiNoteOutOfRangeError, NodeDefinition, NodeId, ParamEnum, PortDefinition,
+    ProcessContext, TimedMidiEvent, audio_node,
     dsp::{
         compact_room::{
             CompactDelayLines, CompactPingPongDelay, CompactPingPongParams, CompactPlateMix,
@@ -52,7 +53,9 @@ pub use crate::{
     embedded_graph::{EmbeddedParameterDescriptor, EmbeddedPortDescriptor},
     engine::{
         fixed_chain::{CpuCyclePeak, FixedChain, FixedChainConfig, SlotMailbox},
-        voice_pool::{HeldNote, NoteStack, PoolVoice, StackNote, VoiceAlloc, VoicePool},
+        voice_pool::{
+            HeldMidiNote, HeldNote, NoteStack, PoolVoice, StackNote, VoiceAlloc, VoicePool,
+        },
     },
     graph::{ParameterDefinition, PortType},
     modules::{

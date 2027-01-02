@@ -175,7 +175,7 @@ pub use engine::{
     AudioThreadState, RtPromotionOutcome, WindowsTimerResolutionGuard,
     enable_windows_high_resolution_timer,
 };
-pub use events::{MidiEvent, TimedMidiEvent};
+pub use events::{MidiEvent, MidiNote, MidiNoteOutOfRangeError, TimedMidiEvent};
 pub use graph::{
     AudioBuffer, DataBatch, DataType, DataValue, DenseNodeId, GraphNode, GraphTelemetry,
     NodeDefinition, NodeId, NodeSubsystemRole, ParamEnum, PortDefinition, ProcessContext,

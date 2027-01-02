@@ -1,6 +1,219 @@
-use serde::{Deserialize, Serialize};
+use core::fmt;
+use core::num::NonZeroU8;
+
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 
 pub type MidiBuffer = crate::buffer_pool::PooledBuffer<TimedMidiEvent>;
+
+/// Error returned when converting an out-of-range integer (`> 127`) into a [`MidiNote`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct MidiNoteOutOfRangeError(pub u8);
+
+impl fmt::Display for MidiNoteOutOfRangeError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        write!(f, "MIDI note {} out of 7-bit range 0..=127", self.0)
+    }
+}
+
+impl core::error::Error for MidiNoteOutOfRangeError {}
+
+/// Strongly typed, zero-overhead 7-bit MIDI note number (`0..=127`).
+///
+/// Stores `note + 1` inside [`NonZeroU8`] so both `MidiNote` and
+/// `Option<MidiNote>` occupy a single byte (`1 B`) via Rust's niche
+/// optimization, eliminating `-1` sentinels and out-of-range note values at
+/// compile time with zero runtime overhead.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+#[repr(transparent)]
+pub struct MidiNote(NonZeroU8);
+
+impl MidiNote {
+    /// Bitmask for 7-bit MIDI data bytes (`0..=127`).
+    pub const MASK: u8 = 0x7F;
+    /// Highest valid raw MIDI note number (`G9`).
+    pub const MAX_RAW: u8 = 127;
+    /// Lowest valid MIDI note (`C-1`, `0`).
+    pub const MIN: Self = Self::from_u7(0);
+    /// Highest valid MIDI note (`G9`, `127`).
+    pub const MAX: Self = Self::from_u7(Self::MAX_RAW);
+    /// MIDI note `C3` (`48`).
+    pub const C3: Self = Self::from_u7(48);
+    /// Middle C (`C4`, `60`).
+    pub const C4: Self = Self::from_u7(60);
+    /// Concert A (`A4`, `69`, `440 Hz`).
+    pub const A4: Self = Self::from_u7(69);
+
+    /// Constructs a [`MidiNote`] if `raw <= 127`, returning `None` otherwise.
+    #[inline(always)]
+    #[must_use]
+    pub const fn try_new(raw: u8) -> Option<Self> {
+        if raw > Self::MAX_RAW {
+            return None;
+        }
+        match NonZeroU8::new(raw + 1) {
+            Some(encoded) => Some(Self(encoded)),
+            None => None,
+        }
+    }
+
+    /// Clamps `raw` into `0..=127` and returns the resulting [`MidiNote`].
+    #[inline(always)]
+    #[must_use]
+    pub const fn new_clamped(raw: u8) -> Self {
+        let clamped = if raw > Self::MAX_RAW {
+            Self::MAX_RAW
+        } else {
+            raw
+        };
+        match NonZeroU8::new(clamped + 1) {
+            Some(encoded) => Self(encoded),
+            None => Self::MIN,
+        }
+    }
+
+    /// Masks a MIDI wire byte to 7 bits (`raw & 0x7F`) with zero branches.
+    #[inline(always)]
+    #[must_use]
+    pub const fn from_u7(raw: u8) -> Self {
+        match NonZeroU8::new((raw & Self::MASK) + 1) {
+            Some(encoded) => Self(encoded),
+            None => Self(NonZeroU8::MIN),
+        }
+    }
+
+    /// Returns the raw 7-bit MIDI note number (`0..=127`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_u8(self) -> u8 {
+        self.0.get() - 1
+    }
+
+    /// Returns the note number as a non-negative `i8` (`0..=127`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_i8(self) -> i8 {
+        self.as_u8() as i8
+    }
+
+    /// Returns the note number as a non-negative `i16` (`0..=127`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_i16(self) -> i16 {
+        self.as_u8() as i16
+    }
+
+    /// Returns the note number as a non-negative `i32` (`0..=127`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_i32(self) -> i32 {
+        self.as_u8() as i32
+    }
+
+    /// Returns the note number as an exact `f32` (`0.0..=127.0`).
+    #[inline(always)]
+    #[must_use]
+    pub const fn as_f32(self) -> f32 {
+        self.as_u8() as f32
+    }
+
+    /// Encodes `Option<MidiNote>` into its exact 1-byte niche representation
+    /// (`0` for `None`, `1..=128` for `Some`) for lock-free `AtomicU8` storage.
+    #[inline(always)]
+    #[must_use]
+    pub const fn encode_option(note: Option<Self>) -> u8 {
+        match note {
+            Some(n) => n.0.get(),
+            None => 0,
+        }
+    }
+
+    /// Decodes a byte produced by [`Self::encode_option`] back into `Option<MidiNote>`.
+    #[inline(always)]
+    #[must_use]
+    pub const fn decode_option(encoded: u8) -> Option<Self> {
+        if encoded == 0 || encoded > Self::MAX_RAW + 1 {
+            return None;
+        }
+        match NonZeroU8::new(encoded) {
+            Some(nz) => Some(Self(nz)),
+            None => None,
+        }
+    }
+}
+
+impl fmt::Debug for MidiNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_tuple("MidiNote").field(&self.as_u8()).finish()
+    }
+}
+
+impl fmt::Display for MidiNote {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        fmt::Display::fmt(&self.as_u8(), f)
+    }
+}
+
+impl From<MidiNote> for u8 {
+    #[inline(always)]
+    fn from(note: MidiNote) -> Self {
+        note.as_u8()
+    }
+}
+
+impl From<MidiNote> for i8 {
+    #[inline(always)]
+    fn from(note: MidiNote) -> Self {
+        note.as_i8()
+    }
+}
+
+impl From<MidiNote> for i16 {
+    #[inline(always)]
+    fn from(note: MidiNote) -> Self {
+        note.as_i16()
+    }
+}
+
+impl From<MidiNote> for i32 {
+    #[inline(always)]
+    fn from(note: MidiNote) -> Self {
+        note.as_i32()
+    }
+}
+
+impl From<MidiNote> for f32 {
+    #[inline(always)]
+    fn from(note: MidiNote) -> Self {
+        note.as_f32()
+    }
+}
+
+impl TryFrom<u8> for MidiNote {
+    type Error = MidiNoteOutOfRangeError;
+
+    #[inline(always)]
+    fn try_from(raw: u8) -> Result<Self, Self::Error> {
+        Self::try_new(raw).ok_or(MidiNoteOutOfRangeError(raw))
+    }
+}
+
+impl Serialize for MidiNote {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_u8(self.as_u8())
+    }
+}
+
+impl<'de> Deserialize<'de> for MidiNote {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        let raw = u8::deserialize(deserializer)?;
+        Self::try_new(raw).ok_or_else(|| {
+            serde::de::Error::invalid_value(
+                serde::de::Unexpected::Unsigned(u64::from(raw)),
+                &"a 7-bit MIDI note number in 0..=127",
+            )
+        })
+    }
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 /// MIDI event with sample-accurate timing.

@@ -106,6 +106,48 @@ impl<T> SlotMailbox<T> {
     pub fn has_pending(&self) -> bool {
         !self.inbox.load(Ordering::Acquire).is_null()
     }
+
+    /// Returns `true` when a retired value is waiting in the outbox for [`Self::poll_reclaim`].
+    #[inline]
+    #[must_use]
+    pub fn has_retired(&self) -> bool {
+        !self.outbox.load(Ordering::Acquire).is_null()
+    }
+
+    /// Returns `true` when either a staged inbox value or an unreclaimed retired value is in flight.
+    #[inline]
+    #[must_use]
+    pub fn has_inflight(&self) -> bool {
+        self.has_pending() || self.has_retired()
+    }
+
+    /// Fallible variant of [`Self::swap_in`] that avoids aborting on OOM.
+    ///
+    /// # Errors
+    /// Returns `Err(next)` if allocating the mailbox wrapper fails on a constrained heap.
+    pub fn try_swap_in(&self, next: T) -> Result<(), T> {
+        let _reclaimed = self.poll_reclaim();
+        let layout = core::alloc::Layout::new::<T>();
+        let ptr = if layout.size() == 0 {
+            Box::into_raw(Box::new(next))
+        } else {
+            // SAFETY: `layout.size() > 0`; if non-null, `raw` is exclusively owned, initialized
+            // once with `next`, and transferred to `self.inbox` (matching `Box::from_raw`).
+            let raw = unsafe { alloc::alloc::alloc(layout).cast::<T>() };
+            if raw.is_null() {
+                return Err(next);
+            }
+            // SAFETY: `raw` is valid, aligned, writable memory for `T`.
+            unsafe { raw.write(next) };
+            raw
+        };
+        let superseded = self.inbox.swap(ptr, Ordering::AcqRel);
+        if !superseded.is_null() {
+            // SAFETY: `superseded` was allocated by `swap_in`/`try_swap_in` and never taken by the audio thread.
+            drop(unsafe { Box::from_raw(superseded) });
+        }
+        Ok(())
+    }
 }
 
 impl<T> Drop for SlotMailbox<T> {
@@ -419,16 +461,23 @@ mod tests {
         assert!(!mailbox.try_swap_rt(&mut live));
         assert!(!mailbox.poll_reclaim());
 
-        mailbox.swap_in(Box::new(ConstGainNode {
-            value: 0.5,
-            drops: Some(&DROPS),
-        }));
+        mailbox
+            .try_swap_in(Box::new(ConstGainNode {
+                value: 0.5,
+                drops: Some(&DROPS),
+            }))
+            .expect("try_swap_in allocates wrapper");
         assert!(mailbox.has_pending());
+        assert!(mailbox.has_inflight());
+        assert!(!mailbox.has_retired());
         assert!(mailbox.try_swap_rt(&mut live));
         assert!(!mailbox.has_pending());
+        assert!(mailbox.has_retired());
+        assert!(mailbox.has_inflight());
         // Old value has NOT been dropped yet (waits for control thread reclaim).
         assert_eq!(DROPS.load(Ordering::Relaxed), 0);
         assert!(mailbox.poll_reclaim());
+        assert!(!mailbox.has_inflight());
         assert_eq!(DROPS.load(Ordering::Relaxed), 1);
     }
 
