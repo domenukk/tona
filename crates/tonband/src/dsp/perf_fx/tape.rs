@@ -1,4 +1,4 @@
-//! Zero-heap analog cassette and vinyl simulator (`2.0 KiB` stereo `i16` ring) for
+//! Zero-heap analog cassette and vinyl simulator (`1.0 KiB` stereo `i16` ring) for
 //! [`super::MasterPerfFx`].
 
 use core::f32::consts::TAU;
@@ -13,13 +13,14 @@ use super::xorshift32_bipolar;
 pub(super) const TAPE_RNG_SEED_L: u32 = 0xA5A5_1357;
 pub(super) const TAPE_RNG_SEED_R: u32 = 0x5A5A_2468;
 
-const TAPE_BUF_LEN: usize = 512;
+const TAPE_BUF_LEN: usize = 256;
 const TAPE_BUF_MASK: usize = TAPE_BUF_LEN - 1;
-const TAPE_BASE_DELAY_U16: u16 = 256;
+const TAPE_BASE_DELAY_U16: u16 = 128;
 const TAPE_BASE_DELAY: f32 = TAPE_BASE_DELAY_U16 as f32;
-const TAPE_MIN_DELAY: f32 = 8.0;
-const TAPE_MAX_DELAY: f32 = 500.0;
-const TAPE_MAX_SWING_MS: f32 = 4.6;
+const TAPE_MIN_DELAY: f32 = 6.0;
+const TAPE_MAX_DELAY: f32 = 248.0;
+const TAPE_MAX_SWING_MS: f32 = 2.0;
+const TAPE_MAX_FLUTTER_MS: f32 = 0.5;
 const TAPE_STEREO_PHASE_OFFSET: f32 = 0.25;
 const TAPE_ASYM_BIAS: f32 = 0.12;
 const TAPE_DRIVE_COMP: f32 = 0.45;
@@ -35,17 +36,17 @@ const TAPE_MS_TO_SEC: f32 = 0.001;
 
 /// Analog cassette / vinyl sim settings for [`super::MasterPerfFx`].
 ///
-/// Combines dual-LFO stereo wow & flutter modulation (`512`-sample `i16` ring = `2.0 KiB`),
+/// Combines dual-LFO stereo wow & flutter modulation (`256`-sample `i16` ring = `1.0 KiB`),
 /// warm asymmetric tape saturation, tape-head HF rolloff, and subtle hiss/dust crackle.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PerfTapeParams {
     /// Slow wow LFO frequency in Hz (e.g. `0.55` for 33⅓ RPM / cassette).
     pub wow_hz: f32,
-    /// Slow wow modulation depth in milliseconds (`0.0..=4.6`).
+    /// Slow wow modulation depth in milliseconds (`0.0..=2.0`).
     pub wow_ms: f32,
     /// Fast flutter LFO frequency in Hz (e.g. `5.8`).
     pub flutter_hz: f32,
-    /// Fast flutter modulation depth in milliseconds (`0.0..=0.9`).
+    /// Fast flutter modulation depth in milliseconds (`0.0..=0.5`).
     pub flutter_ms: f32,
     /// Warm asymmetric tape saturation drive (`1.0..=2.5`).
     pub drive: f32,
@@ -161,7 +162,7 @@ fn tape_channel(
     w & TAPE_BUF_MASK
 }
 
-/// Internal state for the zero-heap analog tape / vinyl sim (`2.0 KiB` stereo `i16` ring).
+/// Internal state for the zero-heap analog tape / vinyl sim (`1.0 KiB` stereo `i16` ring).
 #[derive(Debug, Clone)]
 pub(super) struct TapeState {
     buf: [[i16; TAPE_BUF_LEN]; 2],
@@ -200,7 +201,7 @@ impl TapeState {
         self.wet = 0.0;
     }
 
-    /// Stereo analog tape / vinyl sim block step: handles 5.3 ms prime, quadrature wow/flutter
+    /// Stereo analog tape / vinyl sim block step: handles 2.67 ms prime, quadrature wow/flutter
     /// LFOs, `i16` ring modulation, warm asymmetric saturation, head rolloff, and hiss/crackle.
     /// `l` and `r` must have equal non-zero length.
     #[cfg_attr(target_os = "none", inline(never))]
@@ -245,7 +246,7 @@ impl TapeState {
         self.flut_ph = fp1;
 
         let wow_smp = clamp_f32(spec.wow_ms, 0.0, TAPE_MAX_SWING_MS) * TAPE_MS_TO_SEC * fs;
-        let flut_smp = clamp_f32(spec.flutter_ms, 0.0, 1.2) * TAPE_MS_TO_SEC * fs;
+        let flut_smp = clamp_f32(spec.flutter_ms, 0.0, TAPE_MAX_FLUTTER_MS) * TAPE_MS_TO_SEC * fs;
         let inv_n = 1.0 / frames as f32;
         let omega = clamp_f32(TAU * spec.tone_hz * inv_fs, 0.02, 2.5);
         let drive = max_f32(spec.drive, 1.0);

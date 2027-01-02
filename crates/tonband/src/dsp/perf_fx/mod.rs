@@ -346,7 +346,7 @@ impl MasterPerfFx {
         }
     }
 
-    /// Initializes `MasterPerfFx` directly in uninitialized memory without staging the 2 KiB
+    /// Initializes `MasterPerfFx` directly in uninitialized memory without staging the 1 KiB
     /// tape ring buffer on the caller's stack (important on constrained MCU stacks).
     pub fn init_in_place(slot: &mut core::mem::MaybeUninit<Self>) {
         let ptr = slot.as_mut_ptr();
@@ -488,7 +488,7 @@ impl MasterPerfFx {
             self.crush.step_block(l, r, refs.crush, inv_fs, &tan_pi);
         }
 
-        // 2) Analog tape / vinyl sim (zero idle cost; 5.3 ms prime prevents engage dip)
+        // 2) Analog tape / vinyl sim (zero idle cost; 2.67 ms prime prevents engage dip)
         if refs.tape.is_some() || self.tape.wet > TAPE_WET_EPS {
             self.tape.step_block(l, r, refs.tape, fs, &sin2pi);
         }
@@ -804,10 +804,10 @@ mod tests {
         let mut fx = MasterPerfFx::new();
         fx.reset(48_000.0);
         let spec = PerfTapeParams {
-            wow_hz: 0.65,
-            wow_ms: 2.2,
+            wow_hz: 0.72,
+            wow_ms: 1.85,
             flutter_hz: 5.8,
-            flutter_ms: 0.35,
+            flutter_ms: 0.34,
             drive: 1.65,
             tone_hz: 5200.0,
             hiss: 0.004,
